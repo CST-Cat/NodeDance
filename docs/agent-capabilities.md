@@ -17,7 +17,7 @@
 | 扩展指标、P95 延迟、探测失败率、ICMP 丢包率告警 | `metric`、`probe_latency`、`probe_failure`、`probe_packet_loss` 规则；Web 告警中心 |
 | 费用、计费周期、到期与流量配额提醒 | `nodes.asset` / `nodes.save-asset`；`asset_expiry` / `traffic_quota` 告警规则；Web 注册命令生成、节点设置（删除节点之前）、主机管理与告警中心 |
 | 共享注册密钥 | `agents.create-grant/grants/revoke-grant`；Web → 主机管理 → 批量注册；限时、限次数、可撤销，每台 Agent 独立凭据 |
-| HTTP 回退与压缩 | `auto` 优先 WebSocket，握手失败后使用 HTTP；可明确选用 `http` 或 `websocket`；HTTP 使用帧序号、重试去重和轮询确认 |
+| HTTP 回退与压缩 | `auto` 优先 WebSocket，握手失败后使用 HTTP；可明确选用 `http` 或 `websocket`；HTTP 使用帧序号、重试去重和轮询确认。已接纳的 Agent 会话和管理请求分别限流 |
 | 自动更新与诊断 | `autoUpdate` 经现有更新控制服务执行；`agents.diagnostics` 返回有效配置并隐藏凭据 |
 | 禁用远程终端与 root 脚本 | `disableRemoteControl`；立即拒绝新脚本并取消运行中的脚本，终端会在下次心跳重连后关闭 |
 

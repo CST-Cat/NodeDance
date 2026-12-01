@@ -319,16 +319,6 @@ func (s *Server) watchAgentLease(connection *agentConnection, identity agents.Id
 	}
 }
 
-func (s *Server) beginAgentHandler() bool {
-	s.agentLifecycleMu.Lock()
-	defer s.agentLifecycleMu.Unlock()
-	if s.agentClosing {
-		return false
-	}
-	s.agentWait.Add(1)
-	return true
-}
-
 func (s *Server) startAgentLeaseWatcher(connection *agentConnection, agentID string) (context.Context, context.CancelFunc, bool) {
 	s.agentLifecycleMu.Lock()
 	defer s.agentLifecycleMu.Unlock()
@@ -440,7 +430,7 @@ func (s *Server) installAgentConnection(connection *agentConnection, agentID str
 	return true
 }
 
-func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request, releaseRequest func()) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -454,11 +444,6 @@ func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "browser origins are not permitted on the Agent channel", http.StatusForbidden)
 		return
 	}
-	if !s.beginAgentHandler() {
-		http.Error(w, "Core is shutting down", http.StatusServiceUnavailable)
-		return
-	}
-	defer s.agentWait.Done()
 	digest := auth.DigestToken(credential)
 	identity, err := s.agents.IdentityByCredential(r.Context(), digest)
 	if errors.Is(err, agents.ErrUnauthorized) || errors.Is(err, agents.ErrRevoked) {
@@ -469,6 +454,10 @@ func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Agent authentication failed", http.StatusInternalServerError)
 		return
 	}
+	if !s.admitAgentChannel(w) {
+		return
+	}
+	defer s.releaseAgentChannel()
 	remoteAddr := s.effectiveRemoteAddr(r)
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionContextTakeover})
 	if err != nil {
@@ -477,6 +466,7 @@ func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(protocol.MaxMessageBytes)
 	defer conn.Close(websocket.StatusNormalClosure, "Agent connection closed")
 
+	releaseRequest()
 	s.serveAgentChannel(r.Context(), conn, identity, digest, remoteAddr)
 }
 

@@ -81,6 +81,8 @@ type Server struct {
 	guestCache                 *guestDisplay
 	guestPolicy                guest.Settings
 	requestSlots               chan struct{}
+	agentRequestSlots          chan struct{}
+	agentChannelSlots          chan struct{}
 	jsonReadTimeout            time.Duration
 	transferReadTimeout        time.Duration
 	httpChannelsMu             sync.Mutex
@@ -267,14 +269,18 @@ func New(version string, options Options) (*Server, error) {
 		return nil, fmt.Errorf("prune unavailable guest resources: %w", err)
 	}
 	s := &Server{
-		guestSlots:   make(chan struct{}, 4),
-		guestLimiter: newGuestLimiter(options.Now),
-		version:      version,
-		updateInvoke: options.UpdateInvoke,
-		assets:       newAssetHandler(files),
-		index:        index,
-		store:        store,
-		requestSlots: make(chan struct{}, options.MaxConcurrentRequests), jsonReadTimeout: options.JSONReadTimeout, transferReadTimeout: options.TransferReadTimeout,
+		guestSlots:                make(chan struct{}, 4),
+		guestLimiter:              newGuestLimiter(options.Now),
+		version:                   version,
+		updateInvoke:              options.UpdateInvoke,
+		assets:                    newAssetHandler(files),
+		index:                     index,
+		store:                     store,
+		requestSlots:              make(chan struct{}, options.MaxConcurrentRequests),
+		agentRequestSlots:         make(chan struct{}, maxConcurrentAgentRequests),
+		agentChannelSlots:         make(chan struct{}, maxConcurrentAgentChannels),
+		jsonReadTimeout:           options.JSONReadTimeout,
+		transferReadTimeout:       options.TransferReadTimeout,
 		dataDir:                   store.Dir,
 		development:               options.Development,
 		publicOrigin:              strings.TrimSuffix(options.PublicOrigin, "/"),
@@ -542,16 +548,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(duration))
 	}
-	if r.URL.Path != "/api/v1/health" {
-		select {
-		case s.requestSlots <- struct{}{}:
-			defer func() { <-s.requestSlots }()
-		default:
-			w.Header().Set("Retry-After", "1")
-			w.Header().Set("Connection", "close")
-			http.Error(w, "Core request capacity reached", http.StatusServiceUnavailable)
+	var releaseAgentRequest func()
+	if isAgentChannelPath(r.URL.Path) {
+		releaseAgentRequest = s.admitAgentRequest(w)
+		if releaseAgentRequest == nil {
 			return
 		}
+		defer releaseAgentRequest()
+	} else if r.URL.Path != "/api/v1/health" {
+		if !takeRequestSlot(w, s.requestSlots, "Core request capacity reached") {
+			return
+		}
+		defer func() { <-s.requestSlots }()
 	}
 	if known {
 		for name, description := range operation.Headers {
@@ -564,6 +572,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+	}
+	if releaseAgentRequest != nil {
+		if r.URL.Path == "/ws/v1/agent" {
+			s.handleAgentWebSocket(w, r, releaseAgentRequest)
+		} else {
+			s.handleHTTPAgentChannel(w, r, releaseAgentRequest)
+		}
+		return
 	}
 
 	switch r.URL.Path {
@@ -681,12 +697,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleAgentIdentity(w, r)
 		return
-	case "/api/v1/agents/channel":
-		s.handleHTTPAgentChannel(w, r)
-		return
-	case "/ws/v1/agent":
-		s.handleAgentWebSocket(w, r)
-		return
 	case protocol.FileChunkDataRoute:
 		s.handleFileChunkData(w, r)
 		return
@@ -703,10 +713,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/public/shares/") {
 		s.handlePublicShares(w, r)
-		return
-	}
-	if strings.HasPrefix(r.URL.Path, "/api/v1/agents/channel/") {
-		s.handleHTTPAgentChannel(w, r)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/ws/") {

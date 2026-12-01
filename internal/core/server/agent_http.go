@@ -77,7 +77,7 @@ func readHTTPAgentFrame(w http.ResponseWriter, r *http.Request) ([]byte, error) 
 	}
 	return b, nil
 }
-func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, releaseRequest func()) {
 	if r.Header.Get("Origin") != "" {
 		http.Error(w, "browser origins are not permitted", 403)
 		return
@@ -93,7 +93,7 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "Agent credential rejected", 401)
 		return
 	}
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1/agents/channel")
+	path := strings.TrimPrefix(r.URL.Path, httpAgentChannelPath)
 	if path == "" {
 		if r.Method != "POST" {
 			http.Error(w, "method not allowed", 405)
@@ -114,8 +114,7 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "channel unavailable", 500)
 			return
 		}
-		if !s.beginAgentHandler() {
-			http.Error(w, "Core is shutting down", 503)
+		if !s.admitAgentChannel(w) {
 			return
 		}
 		ctx, cancel := context.WithCancel(s.agentContext)
@@ -125,18 +124,11 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request) 
 		if s.httpChannels == nil {
 			s.httpChannels = map[string]*httpAgentChannel{}
 		}
-		if len(s.httpChannels) >= 1024 {
-			s.httpChannelsMu.Unlock()
-			cancel()
-			s.agentWait.Done()
-			http.Error(w, "channel capacity reached", 429)
-			return
-		}
 		s.httpChannels[id] = c
 		s.httpChannelsMu.Unlock()
 		c.in <- b
 		go func() {
-			defer s.agentWait.Done()
+			defer s.releaseAgentChannel()
 			defer cancel()
 			defer func() { s.httpChannelsMu.Lock(); delete(s.httpChannels, id); s.httpChannelsMu.Unlock() }()
 			s.serveAgentChannel(ctx, c, identity, digest, remoteAddr)
@@ -197,6 +189,7 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		defer c.pollMu.Unlock()
+		releaseRequest()
 		ack, _ := strconv.ParseUint(r.Header.Get("X-Channel-Ack"), 10, 64)
 		if c.pending != nil {
 			if ack == c.readSeq {
