@@ -2,9 +2,13 @@ package history
 
 import (
 	"context"
+	"errors"
+	"log"
 	"time"
 
 	"github.com/CST-Cat/NodeDance/internal/protocol"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 const (
@@ -54,6 +58,7 @@ func (w *BatchWriter) Run(ctx context.Context) {
 	defer timer.Stop()
 	timer.Stop()
 	batch := make([]snapshotWrite, 0, maxHistoryBatch)
+	var nextErrorLog time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -75,8 +80,18 @@ func (w *BatchWriter) Run(ctx context.Context) {
 		}
 		timer.Stop()
 		err := w.store.appendSnapshots(ctx, batch)
-		for _, item := range batch {
-			item.finished <- err
+		if err != nil && ctx.Err() == nil && time.Now().After(nextErrorLog) {
+			log.Printf("NodeDance metric history write failed: %v", err)
+			nextErrorLog = time.Now().Add(time.Minute)
+		}
+		var sqliteErr *sqlite.Error
+		isolate := len(batch) > 1 && errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_CONSTRAINT
+		for index, item := range batch {
+			result := err
+			if isolate {
+				result = w.store.appendSnapshots(ctx, batch[index:index+1])
+			}
+			item.finished <- result
 		}
 		clear(batch)
 	}

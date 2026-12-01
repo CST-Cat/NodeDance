@@ -28,8 +28,9 @@ var (
 )
 
 type Repository struct {
-	db  *sql.DB
-	now func() time.Time
+	db     *sql.DB
+	reader *sql.DB
+	now    func() time.Time
 }
 
 type Enrollment struct {
@@ -71,11 +72,11 @@ type StaleLease struct {
 	Generation uint64
 }
 
-func NewRepository(db *sql.DB, now func() time.Time) *Repository {
+func NewRepository(db, reader *sql.DB, now func() time.Time) *Repository {
 	if now == nil {
 		now = time.Now
 	}
-	return &Repository{db: db, now: now}
+	return &Repository{db: db, reader: reader, now: now}
 }
 
 func (r *Repository) CreateEnrollment(ctx context.Context, displayName, remote string, actor sql.NullInt64, assets ...protocol.NodeAsset) (Enrollment, error) {
@@ -222,7 +223,7 @@ func (r *Repository) lookupCredential(ctx context.Context, digest []byte) (Ident
 	var pendingRotation, requested sql.NullString
 	var revoked sql.NullInt64
 	var credentialState string
-	err := r.db.QueryRowContext(ctx, `SELECT d.id, d.node_id, n.display_name, n.status,
+	err := r.reader.QueryRowContext(ctx, `SELECT d.id, d.node_id, n.display_name, n.status,
 		d.credential_digest, d.pending_credential_digest, d.pending_rotation_id,
 		d.rotation_requested_id, d.revoked_at, n.connection_generation, v.state
 		FROM agent_credential_verifiers v JOIN agent_devices d ON d.id=v.agent_id
@@ -383,7 +384,7 @@ func (r *Repository) ExpireLease(ctx context.Context, nodeID string, generation 
 
 func (r *Repository) ActiveLeaseLastSeen(ctx context.Context, nodeID string, generation uint64) (time.Time, bool, error) {
 	var lastSeen int64
-	err := r.db.QueryRowContext(ctx, `SELECT last_seen_at FROM nodes WHERE id=? AND connection_generation=? AND status='online'`, nodeID, generation).Scan(&lastSeen)
+	err := r.reader.QueryRowContext(ctx, `SELECT last_seen_at FROM nodes WHERE id=? AND connection_generation=? AND status='online'`, nodeID, generation).Scan(&lastSeen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
@@ -631,7 +632,7 @@ func (r *Repository) PrepareRotation(ctx context.Context, authenticated Identity
 }
 
 func (r *Repository) ListNodes(ctx context.Context) ([]Node, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT n.id, n.display_name, n.status, n.connection_generation,
+	rows, err := r.reader.QueryContext(ctx, `SELECT n.id, n.display_name, n.status, n.connection_generation,
 		n.last_seen_at, n.protocol_version, n.agent_version, n.capabilities_json, COALESCE(d.id,''),
 		n.runtime_os, n.runtime_architecture, n.effective_uid, n.effective_gid, n.supplementary_groups_json
 		FROM nodes n LEFT JOIN agent_devices d ON d.node_id=n.id ORDER BY n.created_at, n.id`)

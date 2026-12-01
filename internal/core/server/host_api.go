@@ -153,13 +153,23 @@ func (s *Server) handleHostAPI(w http.ResponseWriter, r *http.Request, current *
 		}
 	}
 	if r.Method != "GET" {
-		if err := audit.Record(r.Context(), s.store.DB, audit.Event{OccurredAt: s.now(), Action: req.Action, Outcome: "accepted", ActorID: requestActor(r), Target: audit.Target{Kind: audit.TargetNode, ID: parts[0]}, RemoteAddr: current.RemoteAddr}); err != nil {
+		event := audit.Event{OccurredAt: s.now(), Action: req.Action, Outcome: "accepted", ActorID: requestActor(r), Target: audit.Target{Kind: audit.TargetNode, ID: parts[0]}, RemoteAddr: current.RemoteAddr}
+		var err error
+		if req.Action == "commands.submit" {
+			err = s.commandAudit.Record(r.Context(), event)
+		} else {
+			err = audit.Record(r.Context(), s.store.DB, event)
+		}
+		if err != nil {
 			http.Error(w, "cannot record host request", 500)
 			return true
 		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	if ctx.Err() != nil {
+		return true
+	}
 	result, err := s.agentHost(ctx, parts[0], req)
 	if err != nil {
 		http.Error(w, err.Error(), 503)

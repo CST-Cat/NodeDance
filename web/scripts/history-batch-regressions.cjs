@@ -40,7 +40,23 @@ async function verify() {
     const prune = await session.call('monitoring.configure', { data: { retentionDays: 7 } })
     assert.equal(prune.status(), 204, await prune.text())
     assert.deepEqual(sqlite(core.database, `SELECT COUNT(*) FROM metrics_hour`), [[0]])
-    const evidence = { nodes: agents.length, offered_per_node: 4, expected_per_node: 3, expected_minimum: 10, expected_maximum: 40, expected_mean: 30, rolled_samples: 15, cleanup_repeated_count: 15, after_short_retention: 0 }
+    const blocked = agents[0].nodeId
+    sqlite(core.database, `CREATE TRIGGER reject_history_sample BEFORE INSERT ON metrics_minute WHEN NEW.node_id='${blocked}' BEGIN SELECT RAISE(ABORT,'storage fixture'); END`)
+    await send(50, 45)
+    await eventually(() => core.logs.includes('metric history write failed'), 'The injected history storage failure was not recorded')
+    await eventually(() => {
+      const result = values()
+      return result.length === 4 && result.every(row => row[0] !== blocked && row[1] === 1 && row[2] === 50)
+    }, 'Healthy nodes did not persist history alongside a failed snapshot')
+    await Promise.all(agents.map(agent => agent.heartbeat()))
+    sqlite(core.database, 'DROP TRIGGER reject_history_sample')
+    await send(50, 45)
+    const recovered = await eventually(() => {
+      const result = values()
+      return result.length === 5 && result
+    }, 'A later report did not recover after the history transaction failed')
+    for (const row of recovered) assert.deepEqual(row.slice(1), [1, 50, 50, 50])
+    const evidence = { nodes: agents.length, offered_per_node: 4, expected_per_node: 3, expected_minimum: 10, expected_maximum: 40, expected_mean: 30, rolled_samples: 15, cleanup_repeated_count: 15, after_short_retention: 0, healthy_nodes_during_write_failure: 4, heartbeats_during_write_failure: 5, same_timestamp_report_recovered: true }
     if (process.env.NODEDANCE_HISTORY_EVIDENCE) fs.writeFileSync(process.env.NODEDANCE_HISTORY_EVIDENCE, JSON.stringify(evidence, null, 2) + '\n')
     console.log('history-batch-regressions passed.')
   } finally {

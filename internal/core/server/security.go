@@ -330,31 +330,34 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tou
 		return nil, false
 	}
 	digest := auth.DigestToken(cookie.Value)
+	ctx := r.Context()
 	var current session
 	var created, lastSeen int64
-	err = s.store.DB.QueryRow(`SELECT s.id, s.csrf_digest, s.created_at, s.last_seen_at, s.user_agent, s.remote_addr, EXISTS(SELECT 1 FROM persistent_sessions p WHERE p.session_id=s.id), u.id, u.role, u.username, u.display_name
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT s.id, s.csrf_digest, s.created_at, s.last_seen_at, s.user_agent, s.remote_addr, EXISTS(SELECT 1 FROM persistent_sessions p WHERE p.session_id=s.id), u.id, u.role, u.username, u.display_name
 		FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_digest=? AND u.enabled=1`, digest).Scan(&current.ID, &current.CSRFDigest, &created, &lastSeen, &current.UserAgent, &current.RemoteAddr, &current.Persistent, &current.UserID, &current.Role, &current.Username, &current.DisplayName)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false
-		}
 		return nil, false
 	}
 	current.Digest = digest
 	current.CreatedAt = time.Unix(0, created)
 	current.LastSeenAt = time.Unix(0, lastSeen)
 	now := s.now()
-	if !current.Persistent && (now.Sub(current.LastSeenAt) >= s.idleTimeout || now.Before(current.LastSeenAt)) {
-		_, _ = s.store.DB.Exec(`DELETE FROM browser_sessions WHERE id=?`, current.ID)
+	age := now.Sub(current.LastSeenAt)
+	if !current.Persistent && (age >= s.idleTimeout || age < 0) {
+		_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM browser_sessions WHERE id=? AND last_seen_at=?`, current.ID, lastSeen)
 		s.clearCookies(w)
 		return nil, false
 	}
-	if touch {
-		if _, err := s.store.DB.Exec(`UPDATE browser_sessions SET last_seen_at=? WHERE id=?`, now.UnixNano(), current.ID); err != nil {
+	refreshInterval := min(time.Second, s.idleTimeout/100)
+	if touch && (age >= refreshInterval || age < 0) {
+		result, err := s.store.DB.ExecContext(ctx, `UPDATE browser_sessions SET last_seen_at=? WHERE id=? AND last_seen_at=?`, now.UnixNano(), current.ID, lastSeen)
+		if err != nil {
 			return nil, false
 		}
-		current.LastSeenAt = now
-		s.setSessionCookie(w, cookie.Value, current.Persistent)
+		if changed, _ := result.RowsAffected(); changed != 0 {
+			current.LastSeenAt = now
+			s.setSessionCookie(w, cookie.Value, current.Persistent)
+		}
 	}
 	return &current, true
 }

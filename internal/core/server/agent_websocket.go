@@ -757,9 +757,7 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 					}
 					continue
 				}
-				if err := s.historyWriter.Append(ctx, identity.NodeID, report, receivedAt); err != nil {
-					return
-				}
+				_ = s.historyWriter.Append(ctx, identity.NodeID, report, receivedAt)
 				s.metrics.Notify(identity.NodeID)
 			case protocol.TypeDocker:
 				if !connection.capabilityNegotiated(protocol.CapabilityDocker) || envelope.Sequence == 0 {

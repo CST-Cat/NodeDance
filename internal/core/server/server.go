@@ -25,6 +25,7 @@ import (
 	"github.com/CST-Cat/NodeDance/internal/control"
 	"github.com/CST-Cat/NodeDance/internal/core/agents"
 	corealerts "github.com/CST-Cat/NodeDance/internal/core/alerts"
+	"github.com/CST-Cat/NodeDance/internal/core/audit"
 	"github.com/CST-Cat/NodeDance/internal/core/auth"
 	corecompose "github.com/CST-Cat/NodeDance/internal/core/compose"
 	"github.com/CST-Cat/NodeDance/internal/core/config"
@@ -110,6 +111,7 @@ type Server struct {
 	metrics                    *coremetrics.Store
 	history                    *corehistory.Store
 	historyWriter              *corehistory.BatchWriter
+	commandAudit               *audit.BatchWriter
 	dashboardPreferences       *dashboard.Repository
 	tasks                      *coretasks.Store
 	composeProjects            *corecompose.Store
@@ -291,7 +293,7 @@ func New(version string, options Options) (*Server, error) {
 		websocketCheckInterval:    options.WebSocketCheckInterval,
 		now:                       options.Now,
 		hashSetupPassword:         auth.HashPassword,
-		agents:                    agents.NewRepository(store.DB, options.Now),
+		agents:                    agents.NewRepository(store.DB, store.Reader(), options.Now),
 		metrics:                   coremetrics.NewStore(),
 		countries:                 geolocation.New(),
 		history:                   &corehistory.Store{DB: store.DB},
@@ -457,6 +459,9 @@ func New(version string, options Options) (*Server, error) {
 	s.historyWriter = corehistory.NewBatchWriter(*s.history)
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("history-writer", func() { s.historyWriter.Run(s.agentContext) })
+	s.commandAudit = audit.NewBatchWriter(store.DB)
+	s.agentWait.Add(1)
+	go s.runBackgroundWorker("command-audit-writer", func() { s.commandAudit.Run(s.agentContext) })
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("service-probes", s.serviceProbeScheduler)
 	if s.alerts != nil {

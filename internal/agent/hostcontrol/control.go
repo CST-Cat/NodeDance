@@ -196,8 +196,10 @@ func (m *Manager) Handle(req protocol.HostRequest) protocol.HostResponse {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		var j protocol.CommandJob
-		if e := m.readJob(req.JobID, &j); e != nil {
+		if e := m.readJob(req.JobID, &j); errors.Is(e, os.ErrNotExist) {
 			return fail(404, errors.New("command job not found"))
+		} else if e != nil {
+			return fail(500, errors.New("command state unavailable"))
 		}
 		if req.Action == "commands.cancel" {
 			if cancel := m.running[req.JobID]; cancel != nil {
@@ -409,10 +411,7 @@ func (m *Manager) startQueued(j protocol.CommandJob, deadline time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !time.Now().Before(deadline) {
-		now := time.Now().UTC()
-		j.FinishedAt = &now
-		j.Status, j.Error = "expired", errCommandExpired.Error()
-		m.finishLocked(j)
+		m.expireQueuedLocked(j)
 		return false
 	}
 	j.Status = "running"
@@ -423,9 +422,20 @@ func (m *Manager) startQueued(j protocol.CommandJob, deadline time.Time) bool {
 		m.finishLocked(j)
 		return false
 	}
+	if !time.Now().Before(deadline) {
+		m.expireQueuedLocked(j)
+		return false
+	}
 	j.Output = ""
 	m.history[j.ID] = j
 	return true
+}
+
+func (m *Manager) expireQueuedLocked(j protocol.CommandJob) {
+	now := time.Now().UTC()
+	j.FinishedAt = &now
+	j.Status, j.Error = "expired", errCommandExpired.Error()
+	m.finishLocked(j)
 }
 
 func (m *Manager) finishLocked(j protocol.CommandJob) {
