@@ -108,3 +108,9 @@ Compose 项目删除接入共享 Task／TaskJournal：按精确项目上下文�
 The host metric block also reports `diskIO.readBytesPerSecond` and `diskIO.writeBytesPerSecond` from whole hardware block-device counter deltas. The first sample, device-set changes and counter resets are unavailable intervals; they must not be rendered as zero throughput. Numeric history and alert keys are `disk.read_bytes_per_second` and `disk.write_bytes_per_second`. See [node overview](overview.md) for the live chart and runtime information.
 
 诊断实体超过已有载荷预算时，Agent 用二分查找保留可容纳的最大有序前缀，避免每删除一条就重新序列化整个列表。载荷上限、截断标记和缺失数据语义不变。
+
+### Durable host commands / 可离线投递的主机命令
+
+The operations console and CLI/TUI discover `commands.enqueue`, `commands.queue-list`, `commands.queue-get` and `commands.queue-cancel`. The caller supplies `confirm: true`, `allowOffline: true`, `ttlSeconds` in 1–86400, the usual command and timeout, and a stable `Idempotency-Key`. The scope of a key is one node. Repeating the same intent and TTL returns the same job; changing either yields HTTP 409. `commands.submit` remains the immediate online operation. The durable path requires an Agent that negotiates `agent.command-queue.v1` over the existing authenticated WebSocket or HTTP channel.
+
+核心先将任务和管理员审计记录写入同一 SQLite 事务，再返回 HTTP 202。脚本在待发时以 AEAD 加密，并绑定目标设备和作业 ID。每个节点最多 32 个未终结作业，全局最多 256 个，已完成历史保留 7 天，队列表上限 5000 行。节点离线时保留到任务有效期，操作者可在首次分派前取消。分派会再次校验原提交者的管理员权限和设备登记状态。Agent 在执行前核验截止时间，并为收到、执行中和终态保存本地记录。在确定请求未进入 Agent 时最多分派四次，回复不确定时按原 ID 只读对账。执行中断或缺少可验证记录时保留 `unknown`。Core 保存结果后通知 Agent 持久化确认，终态和结果确认是独立状态。时间截止依赖 Core 与 Agent 的系统时钟同步；`commands.queue-get` 可以在 Agent 离线时返回 Core 已保存的结果。

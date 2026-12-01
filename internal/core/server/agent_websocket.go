@@ -767,7 +767,7 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 					}
 					continue
 				}
-				if err := s.history.AppendSnapshot(ctx, identity.NodeID, report, receivedAt); err != nil {
+				if err := s.historyWriter.Append(ctx, identity.NodeID, report, receivedAt); err != nil {
 					return
 				}
 				s.metrics.Notify(identity.NodeID)

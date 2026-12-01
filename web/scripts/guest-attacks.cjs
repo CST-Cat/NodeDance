@@ -92,7 +92,7 @@ module.exports=async function attack({base,page,visitor,admin,headers,current,id
  console.log('GUEST SECURITY: public scope and IDOR')
  const selected=JSON.parse((await guestDisplay()).body)
  const publicID=selected.nodes[0].id
- const idorTargets=[...['metrics','history','preferences','containers','files','commands','agent-settings'].flatMap(suffix=>['/api/v1/nodes/'+identity.nodeId+'/'+suffix,'/api/v1/nodes/'+publicID+'/'+suffix]),'/api/v1/agents/'+publicID+'/revoke']
+ const idorTargets=[...['metrics','history','preferences','containers','files','commands','commands/queue','agent-settings'].flatMap(suffix=>['/api/v1/nodes/'+identity.nodeId+'/'+suffix,'/api/v1/nodes/'+publicID+'/'+suffix]),'/api/v1/agents/'+publicID+'/revoke']
  for(const url of idorTargets){const r=await browserRequest(url,url.endsWith('/revoke')?'POST':'GET',payload,hostileHeaders);record('IDOR:'+url.split('/').pop()+':'+results.length,r.status===401,{status:r.status})}
  for(const query of ['nodeId='+identity.nodeId,'nodeId='+publicID,'metrics=memory.used_percent','metrics[]=system.hostname','historyHours=8760','from=1900-01-01&to=2999-01-01','mode=admin&includePrivate=true','__proto__[enabled]=true','nodeId=../guest/settings','nodeId=%00','nodeId=a;b','nodeId=%zz']){
   const r=await browserRequest('/api/v1/public/guest/display?'+query);record('public-query:'+query.split('=')[0]+':'+results.length,r.status===400,{status:r.status})

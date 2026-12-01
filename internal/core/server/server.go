@@ -107,6 +107,7 @@ type Server struct {
 	agents                     *agents.Repository
 	metrics                    *coremetrics.Store
 	history                    *corehistory.Store
+	historyWriter              *corehistory.BatchWriter
 	dashboardPreferences       *dashboard.Repository
 	tasks                      *coretasks.Store
 	composeProjects            *corecompose.Store
@@ -444,7 +445,12 @@ func New(version string, options Options) (*Server, error) {
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("agent-offline-sweeper", s.agentOfflineSweeper)
 	s.agentWait.Add(1)
+	go s.runBackgroundWorker("command-queue", s.runQueuedCommands)
+	s.agentWait.Add(1)
 	go s.runBackgroundWorker("history-retention", s.historyRetentionWorker)
+	s.historyWriter = corehistory.NewBatchWriter(*s.history)
+	s.agentWait.Add(1)
+	go s.runBackgroundWorker("history-writer", func() { s.historyWriter.Run(s.agentContext) })
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("service-probes", s.serviceProbeScheduler)
 	if s.alerts != nil {

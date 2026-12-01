@@ -3,7 +3,6 @@ package hostcontrol
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -81,7 +80,7 @@ func Open(ctx context.Context, dir string) (*Manager, error) {
 		if err := localstate.Read(f, &j); err != nil {
 			return nil, err
 		}
-		if j.Status == "running" {
+		if j.Status == "received" || j.Status == "running" {
 			j.Status = "interrupted"
 			now := time.Now().UTC()
 			j.FinishedAt = &now
@@ -167,12 +166,29 @@ func (m *Manager) Handle(req protocol.HostRequest) protocol.HostResponse {
 		m.sshMu.Unlock()
 		s := m.Settings()
 		return protocol.HostResponse{Status: 200, Settings: &s, SSH: &ssh, Diagnostics: map[string]any{"uid": os.Geteuid(), "pid": os.Getpid(), "stateDirectory": m.dir, "credential": "[redacted]", "settingsApply": "sampling on next interval; connection settings on reconnect", "updates": "built-in"}}
-	case "commands.submit":
-		j, err := m.submit(req)
+	case "commands.submit", "commands.queue-submit":
+		queued := req.Action == "commands.queue-submit"
+		if queued && (req.ExpiresAt == nil || req.Command == nil || req.RequestHash != protocol.CommandDigest(*req.Command)) {
+			return fail(400, errors.New("invalid queued command envelope"))
+		}
+		j, err := m.submit(req, queued)
 		if err != nil {
+			if queued && errors.Is(err, errCommandBusy) {
+				return fail(429, err)
+			}
+			if queued && errors.Is(err, errCommandExpired) {
+				return fail(410, err)
+			}
 			return fail(400, err)
 		}
 		return protocol.HostResponse{Status: 202, Job: &j}
+	case "commands.queue-ack":
+		if !validJobID(req.JobID) {
+			return fail(400, errors.New("invalid command job ID"))
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.confirmResult(req)
 	case "commands.get", "commands.cancel":
 		if !validJobID(req.JobID) {
 			return fail(400, errors.New("invalid command job ID"))
@@ -246,7 +262,13 @@ func validJobID(id string) bool {
 	return e == nil
 }
 func (m *Manager) jobPath(id string) string { return filepath.Join(m.dir, "commands", id+".json") }
-func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) {
+
+var (
+	errCommandBusy    = errors.New("Agent command concurrency limit reached")
+	errCommandExpired = errors.New("queued command dispatch window expired")
+)
+
+func (m *Manager) submit(req protocol.HostRequest, queued bool) (protocol.CommandJob, error) {
 	if req.Command == nil {
 		return protocol.CommandJob{}, errors.New("command is required")
 	}
@@ -257,9 +279,7 @@ func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) 
 		return protocol.CommandJob{}, errors.New("Idempotency-Key must contain 8..128 bytes")
 	}
 	id := protocol.CommandJobID(req.IdempotencyKey)
-	data, _ := json.Marshal(req.Command)
-	digest := sha256.Sum256(data)
-	hash := hex.EncodeToString(digest[:])
+	hash := protocol.CommandDigest(*req.Command)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.settings.DisableRemoteControl {
@@ -277,8 +297,11 @@ func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return j, errors.New("command state unavailable")
 	}
+	if queued && !time.Now().Before(*req.ExpiresAt) {
+		return j, errCommandExpired
+	}
 	if len(m.running) >= 4 {
-		return j, errors.New("Agent command concurrency limit reached")
+		return j, errCommandBusy
 	}
 	if len(m.history) >= maxCommandHistoryFiles {
 		if _, err := m.cleanupLocked(time.Now()); err != nil {
@@ -289,6 +312,9 @@ func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) 
 		return j, errors.New("command history is occupied by unresolved work")
 	}
 	j = protocol.CommandJob{ID: id, Status: "running", StartedAt: time.Now().UTC(), RequestHash: hash}
+	if queued {
+		j.Status = "received"
+	}
 	if err := localstate.Write(m.jobPath(id), j); err != nil {
 		return j, err
 	}
@@ -297,7 +323,14 @@ func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) 
 	m.history[id] = j
 	m.wg.Add(1)
 	script := req.Command.Script
-	go func() { defer m.wg.Done(); defer cancel(); m.execute(ctx, j, script) }()
+	go func() {
+		defer m.wg.Done()
+		defer cancel()
+		if queued && !m.startQueued(j, *req.ExpiresAt) {
+			return
+		}
+		m.execute(ctx, j, script)
+	}()
 	return j, nil
 }
 
@@ -369,14 +402,75 @@ func (m *Manager) execute(ctx context.Context, j protocol.CommandJob, script str
 	output.mu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.finishLocked(j)
+}
+
+func (m *Manager) startQueued(j protocol.CommandJob, deadline time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !time.Now().Before(deadline) {
+		now := time.Now().UTC()
+		j.FinishedAt = &now
+		j.Status, j.Error = "expired", errCommandExpired.Error()
+		m.finishLocked(j)
+		return false
+	}
+	j.Status = "running"
+	if err := localstate.Write(m.jobPath(j.ID), j); err != nil {
+		now := time.Now().UTC()
+		j.FinishedAt = &now
+		j.Status, j.Error = "unknown", "could not durably mark command start"
+		m.finishLocked(j)
+		return false
+	}
+	j.Output = ""
+	m.history[j.ID] = j
+	return true
+}
+
+func (m *Manager) finishLocked(j protocol.CommandJob) {
 	if err := localstate.Write(m.jobPath(j.ID), j); err != nil {
 		j.Status = "unknown"
-		j.Error = "command executed but result persistence failed; inspect before issuing a new command"
+		j.Error = "command result persistence failed; inspect before issuing a new command"
 		fmt.Fprintln(os.Stderr, "could not persist command result")
 	}
 	delete(m.running, j.ID)
 	j.Output = ""
 	m.history[j.ID] = j
+}
+
+func (m *Manager) confirmResult(req protocol.HostRequest) protocol.HostResponse {
+	var job protocol.CommandJob
+	if err := m.readJob(req.JobID, &job); errors.Is(err, os.ErrNotExist) {
+		return protocol.HostResponse{Status: 404, Error: "command job not found"}
+	} else if err != nil {
+		return protocol.HostResponse{Status: 500, Error: "command state unavailable"}
+	}
+	if job.FinishedAt == nil || job.RequestHash != req.RequestHash {
+		return protocol.HostResponse{Status: 409, Error: "command result is not identifiable"}
+	}
+	if job.ResultConfirmedAt == nil {
+		now := time.Now().UTC()
+		job.ResultConfirmedAt = &now
+		var err error
+		if job.Archived {
+			data, encodeErr := json.Marshal(job)
+			err = encodeErr
+			if err == nil {
+				_, err = m.archive.Exec("UPDATE command_archive SET job_json=? WHERE id=?", string(data), job.ID)
+			}
+		} else {
+			err = localstate.Write(m.jobPath(job.ID), job)
+		}
+		if err != nil {
+			return protocol.HostResponse{Status: 500, Error: "could not persist result acknowledgement"}
+		}
+		if !job.Archived {
+			job.Output = ""
+			m.history[job.ID] = job
+		}
+	}
+	return protocol.HostResponse{Status: 200}
 }
 
 func eligibleAutomaticUpdate(channel string, check update.Check) bool {

@@ -56,7 +56,7 @@ var actions = map[string]struct{}{
 	"update_apply":         {}, "update_rollback": {}, "update_delete_backup": {},
 	"setup": {}, "login": {}, "logout": {}, "password_change": {},
 	"session_revoke": {}, "appearance_update": {}, "image_upload": {},
-	"agent_grant_create": {}, "agent_grant_revoke": {}, "node_asset_update": {}, "settings.put": {}, "commands.submit": {}, "commands.cancel": {}, "commands.cleanup": {}, "commands.batch": {}, "commands.batch-cancel": {},
+	"agent_grant_create": {}, "agent_grant_revoke": {}, "node_asset_update": {}, "settings.put": {}, "commands.submit": {}, "commands.cancel": {}, "commands.enqueue": {}, "commands.queue-cancel": {}, "commands.cleanup": {}, "commands.batch": {}, "commands.batch-cancel": {},
 	"node_delete": {}, "agent_enrollment_renew": {}, "agent_enrollment_create": {}, "agent_enrollment_consume": {},
 	"agent_revoke": {}, "agent_rotation_request": {},
 	"agent_rotation_prepare": {}, "agent_rotation_commit": {},

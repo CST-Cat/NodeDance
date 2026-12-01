@@ -12,7 +12,7 @@ const FineInterval = 5 * time.Second
 const FineRetention = 24 * time.Hour
 const FineMaxRange = 4 * time.Hour
 
-func appendFine(ctx context.Context, tx *sql.Tx, node string, snapshot protocol.MetricsSnapshot, received time.Time) error {
+func appendFine(ctx context.Context, tx *sql.Tx, cursor *sql.Stmt, node string, snapshot protocol.MetricsSnapshot, received time.Time) error {
 	interval := 5
 	if snapshot.Host != nil && snapshot.Host.FastIntervalSeconds > 0 {
 		interval = snapshot.Host.FastIntervalSeconds
@@ -21,12 +21,8 @@ func appendFine(ctx context.Context, tx *sql.Tx, node string, snapshot protocol.
 		if status != protocol.MetricKnown || sampled.IsZero() || age < 0 || age > int64(interval)*3000 || !finite(value) || value < 0 {
 			return nil
 		}
-		result, err := tx.ExecContext(ctx, `INSERT INTO metric_sample_cursor(node_id,metric_key,sampled_at) VALUES(?,?,?) ON CONFLICT(node_id,metric_key) DO UPDATE SET sampled_at=excluded.sampled_at WHERE excluded.sampled_at!=metric_sample_cursor.sampled_at`, node, "5s:"+key, sampled.UnixNano())
-		if err != nil {
-			return err
-		}
-		count, err := result.RowsAffected()
-		if err != nil || count == 0 {
+		fresh, err := advanceSampleCursor(ctx, cursor, node, "5s:"+key, sampled)
+		if err != nil || !fresh {
 			return err
 		}
 		bucket := received.Add(-time.Duration(age) * time.Millisecond).Truncate(FineInterval).Unix()

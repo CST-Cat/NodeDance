@@ -3,8 +3,8 @@ package protocol
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
-	"github.com/CST-Cat/NodeDance/internal/sshconnection"
 	"math"
 	"net"
 	"net/url"
@@ -12,6 +12,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/CST-Cat/NodeDance/internal/sshconnection"
+)
+
+const (
+	CapabilityCommandQueue    = "agent.command-queue.v1"
+	CommandQueueMaxTTLSeconds = 86400
 )
 
 const (
@@ -277,6 +284,31 @@ type CommandSpec struct {
 	Confirm        bool   `json:"confirm"`
 }
 
+type QueuedCommandSpec struct {
+	CommandSpec
+	AllowOffline bool `json:"allowOffline"`
+	TTLSeconds   int  `json:"ttlSeconds"`
+}
+
+type QueuedCommandJob struct {
+	NodeID               string      `json:"nodeId"`
+	ID                   string      `json:"id"`
+	Status               string      `json:"status"`
+	Attempts             int         `json:"attempts"`
+	CreatedAt            time.Time   `json:"createdAt"`
+	UpdatedAt            time.Time   `json:"updatedAt"`
+	ExpiresAt            time.Time   `json:"expiresAt"`
+	Reason               string      `json:"reason,omitempty"`
+	Result               *CommandJob `json:"result,omitempty"`
+	ResultAcknowledgedAt *time.Time  `json:"resultAcknowledgedAt,omitempty"`
+}
+
+func CommandDigest(c CommandSpec) string {
+	data, _ := json.Marshal(c)
+	digest := sha256.Sum256(data)
+	return hex.EncodeToString(digest[:])
+}
+
 func ValidateCommand(c CommandSpec) error {
 	if !c.Confirm || strings.TrimSpace(c.Script) == "" || len(c.Script) > MaxCommandScriptBytes || strings.ContainsRune(c.Script, 0) || c.TimeoutSeconds < MinCommandTimeoutSeconds || c.TimeoutSeconds > MaxCommandTimeoutSeconds {
 		return errors.New("command requires confirmation, a script up to 32 KiB and timeout 1..3600 seconds")
@@ -285,16 +317,17 @@ func ValidateCommand(c CommandSpec) error {
 }
 
 type CommandJob struct {
-	Archived    bool       `json:"archived,omitempty"`
-	ID          string     `json:"id"`
-	Status      string     `json:"status"`
-	StartedAt   time.Time  `json:"startedAt"`
-	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
-	ExitCode    *int       `json:"exitCode,omitempty"`
-	Output      string     `json:"output"`
-	Truncated   bool       `json:"truncated"`
-	Error       string     `json:"error,omitempty"`
-	RequestHash string     `json:"requestHash"`
+	ResultConfirmedAt *time.Time `json:"resultConfirmedAt,omitempty"`
+	Archived          bool       `json:"archived,omitempty"`
+	ID                string     `json:"id"`
+	Status            string     `json:"status"`
+	StartedAt         time.Time  `json:"startedAt"`
+	FinishedAt        *time.Time `json:"finishedAt,omitempty"`
+	ExitCode          *int       `json:"exitCode,omitempty"`
+	Output            string     `json:"output"`
+	Truncated         bool       `json:"truncated"`
+	Error             string     `json:"error,omitempty"`
+	RequestHash       string     `json:"requestHash"`
 }
 type HostRequest struct {
 	Action         string         `json:"action"`
@@ -302,6 +335,8 @@ type HostRequest struct {
 	Command        *CommandSpec   `json:"command,omitempty"`
 	JobID          string         `json:"jobId,omitempty"`
 	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
+	ExpiresAt      *time.Time     `json:"expiresAt,omitempty"`
+	RequestHash    string         `json:"requestHash,omitempty"`
 }
 type CommandCleanup struct {
 	Archived int `json:"archived"`

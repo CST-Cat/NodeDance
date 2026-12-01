@@ -1,0 +1,193 @@
+const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { once } = require('node:events')
+const { performance } = require('node:perf_hooks')
+const { request } = require('playwright')
+const rootAgent = require('./agent-fixture.cjs')
+const protocolAgent = require('./protocol-agent.cjs')
+const { startCore, signIn, eventually, sqlite } = require('./core-fixture.cjs')
+
+async function verify() {
+  const files = fs.mkdtempSync(path.join(os.tmpdir(), 'nodedance-queue-effect-'))
+  let core, session, viewer, anonymous, agent, channel
+  const data = { cases: [] }
+  const store = (name, details) => data.cases.push({ name, ...details })
+  const marker = name => path.join(files, name)
+  const lines = name => fs.existsSync(marker(name)) ? fs.readFileSync(marker(name), 'utf8').trim().split('\n') : []
+  const script = name => `printf '%s\\n' run >> '${marker(name)}'`
+  const caseSpec = (name, ttlSeconds = 120) => ({ script: script(name), timeoutSeconds: 15, confirm: true, allowOffline: true, ttlSeconds })
+  const change = (node, id) => ({ nodeId: node, jobId: id })
+  const status = async (name, options, expected) => {
+    const response = await session.call(name, options)
+    assert.equal(response.status(), expected, await response.text())
+    return response
+  }
+  const enqueue = async (node, payload, key = crypto.randomUUID(), expected = 202) =>
+    status('commands.enqueue', { parameters: { nodeId: node }, data: payload, headers: { 'Idempotency-Key': key } }, expected)
+  const read = async (node, id) => (await status('commands.queue-get', { parameters: change(node, id) }, 200)).json()
+  const reaches = async (node, id, expected, ack = false) => eventually(async () => {
+    const state = await read(node, id)
+    if (state.status !== expected || (ack && !state.resultAcknowledgedAt)) return null
+    return state
+  }, `queue did not reach ${expected}${ack ? ' with an acknowledged result' : ''}`, 300, 100)
+
+  try {
+    core = await startCore()
+    const credentials = core.credentials()
+    session = await signIn(core.base, credentials)
+    const rebootCore = async () => {
+      const exited = once(core.process, 'exit')
+      core.process.kill('SIGKILL')
+      await exited
+      core = await startCore({ port: core.port, directory: core.directory })
+    }
+    const enrollmentStart = performance.now()
+    agent = await rootAgent({ session, displayName: 'Isolated queued command Agent', files })
+    const node = agent.nodeId
+    const original = caseSpec('offline')
+    const key = crypto.randomUUID()
+    await status('commands.submit', {
+      parameters: { nodeId: node }, data: { script: original.script, timeoutSeconds: 15, confirm: true },
+      headers: { 'Idempotency-Key': crypto.randomUUID() },
+    }, 503)
+    await enqueue(node, { ...original, allowOffline: false }, undefined, 400)
+    await enqueue(node, { ...original, ttlSeconds: 0 }, undefined, 400)
+    const duplicateReplies = await Promise.all([enqueue(node, original, key), enqueue(node, original, key)])
+    const [created, replay] = await Promise.all(duplicateReplies.map(reply => reply.json()))
+    assert.equal(created.status, 'queued')
+    assert.equal(replay.id, created.id)
+    await enqueue(node, caseSpec('different'), key, 409)
+    await enqueue(node, { ...original, ttlSeconds: 121 }, key, 409)
+    const [encrypted] = sqlite(core.database, 'SELECT CAST(command_blob AS BLOB),status,attempts FROM queued_host_commands WHERE job_id=?', [created.id])
+    assert.equal(encrypted[1], 'queued')
+    assert.equal(encrypted[2], 0)
+    assert.ok(encrypted[0].length > 0 && !encrypted[0].includes(Buffer.from(original.script).toString('hex')))
+    assert.deepEqual(lines('offline'), [])
+    const expire = await (await enqueue(node, caseSpec('expired', 1))).json()
+    const cancel = await (await enqueue(node, caseSpec('cancelled'))).json()
+    const cancelResult = await (await status('commands.queue-cancel', { parameters: change(node, cancel.id) }, 200)).json()
+    assert.equal(cancelResult.status, 'cancelled')
+    await reaches(node, expire.id, 'expired')
+    await rebootCore()
+    assert.equal((await read(node, created.id)).status, 'queued')
+    const recoveryStarted = performance.now()
+    await agent.start()
+    const offline = await reaches(node, created.id, 'succeeded', true)
+    assert.deepEqual(lines('offline'), ['run'])
+    assert.deepEqual(lines('cancelled'), [])
+    assert.deepEqual(lines('expired'), [])
+    assert.deepEqual(lines('different'), [])
+    assert.equal(offline.attempts, 1)
+    assert.equal(offline.result.exitCode, 0)
+    const receipt = await (await status('commands.get', { parameters: change(node, created.id) }, 200)).json()
+    assert.ok(receipt.job.resultConfirmedAt)
+    await status('commands.queue-cancel', { parameters: change(node, created.id) }, 409)
+    store('offline_core_crash', { baseline_http: 503, queued_http: 202, duplicate_returned_same_id: true, intent_conflict_http: 409, exits: lines('offline').length, recovered_ack_ms: performance.now() - recoveryStarted, fixture_elapsed_ms: performance.now() - enrollmentStart, expired_runs: 0, cancelled_runs: 0 })
+
+    const current = await (await enqueue(node, { ...caseSpec('core-active'), script: `${script('core-active')}\nsleep 2\n${script('core-finished')}` })).json()
+    await eventually(() => lines('core-active').length === 1, 'command did not start before crash')
+    const recoveryAfterDispatch = performance.now()
+    await rebootCore()
+    await reaches(node, current.id, 'succeeded', true)
+    assert.deepEqual(lines('core-active'), ['run'])
+    assert.deepEqual(lines('core-finished'), ['run'])
+    store('core_crash_after_side_effect', { starts: 1, finishes: 1, recovered_ack_ms: performance.now() - recoveryAfterDispatch })
+
+    const interruption = await (await enqueue(node, { ...caseSpec('agent-active'), script: `${script('agent-active')}\nsleep 600\n${script('unexpected-replay')}`, timeoutSeconds: 120 })).json()
+    await eventually(() => lines('agent-active').length === 1, 'command did not start before Agent crash')
+    const agentRecovery = performance.now()
+    await agent.kill()
+    await agent.start()
+    const unknown = await reaches(node, interruption.id, 'unknown', true)
+    assert.equal(unknown.result.status, 'interrupted')
+    assert.equal(unknown.attempts, 1)
+    assert.deepEqual(lines('agent-active'), ['run'])
+    assert.deepEqual(lines('unexpected-replay'), [])
+    store('agent_crash_during_execution', { starts: 1, repeats: 0, state: unknown.status, agent_state: unknown.result.status, recovered_ack_ms: performance.now() - agentRecovery })
+
+    const channelCaps = ['agent.heartbeat.v1', 'agent.host.v1', 'agent.command-queue.v1']
+    channel = await protocolAgent({ session, displayName: 'Acknowledgement loss fixture', capabilities: channelCaps })
+    await channel.open()
+    await channel.heartbeat()
+    const pending = await (await enqueue(channel.nodeId, caseSpec('lost-reply'))).json()
+    const first = await channel.receiveType('host_request')
+    assert.equal(first.payload.action, 'commands.queue-submit')
+    const digest = first.payload.requestHash
+    const startedAt = new Date().toISOString()
+    const finished = { id: pending.id, status: 'succeeded', startedAt, finishedAt: startedAt, exitCode: 0, output: 'fixture', truncated: false, requestHash: digest }
+    await channel.close()
+    const oldGeneration = channel.generation
+    const saved = channel
+    channel = null
+    const api = await request.newContext()
+    try {
+      const headers = { Authorization: 'Bearer ' + saved.credential }
+      const opened = await api.post(core.base + '/api/v1/agents/channel', { headers, data: { version: 1, type: 'hello', payload: { agentId: saved.agentId, nodeId: saved.nodeId, agentVersion: 'dev', capabilities: channelCaps, permissions: { os: 'linux', architecture: 'arm64', effectiveUid: 0, effectiveGid: 0, supplementaryGroups: [0] } } } })
+      assert.equal(opened.status(), 201, await opened.text())
+      const endpoint = core.base + '/api/v1/agents/channel/' + (await opened.json()).channelId
+      let ack = '0', sequence = 0
+      const readFrame = async () => {
+        const response = await api.get(endpoint, { headers: { ...headers, 'X-Channel-Ack': ack } })
+        assert.equal(response.status(), 200, await response.text())
+        ack = response.headers()['x-channel-sequence']
+        return response.json()
+      }
+      const hello = await readFrame(), generation = hello.payload.generation
+      assert.ok(generation > oldGeneration)
+      const respond = async (type, payload, requestID, heartbeatSequence) => {
+        const response = await api.post(endpoint, { headers: { ...headers, 'X-Channel-Sequence': String(++sequence), 'X-Channel-Ack': ack }, data: { version: 1, type, generation, sequence: heartbeatSequence ?? 0, requestId: requestID, payload } })
+        assert.equal(response.status(), 204, await response.text())
+      }
+      await respond('heartbeat', { capabilities: channelCaps }, undefined, 1)
+      assert.equal((await readFrame()).type, 'heartbeat_ack')
+      const reconcile = await readFrame()
+      assert.equal(reconcile.payload.action, 'commands.get')
+      assert.equal(reconcile.payload.jobId, pending.id)
+      await respond('host_response', { status: 200, job: finished }, reconcile.requestId)
+      const confirmation = await readFrame()
+      assert.equal(confirmation.payload.action, 'commands.queue-ack')
+      assert.equal((await read(saved.nodeId, pending.id)).status, 'succeeded')
+      await respond('host_response', { status: 200 }, confirmation.requestId)
+      const completed = await reaches(saved.nodeId, pending.id, 'succeeded', true)
+      assert.equal(completed.attempts, 1)
+      store('lost_submit_response', { initial_generation: oldGeneration, recovered_generation: generation, mutation_attempts: completed.attempts, output_received: true, result_acknowledged: true })
+      await api.delete(endpoint, { headers })
+    } finally {
+      await api.dispose()
+    }
+
+    const account = { username: 'queue-viewer', displayName: 'Queue viewer', password: 'Queue-viewer-Password-1821', role: 'viewer' }
+    await status('accounts.create', { data: account }, 201)
+    viewer = await signIn(core.base, account)
+    anonymous = await request.newContext()
+    const parameters = change(node, created.id)
+    for (const operation of ['commands.enqueue', 'commands.queue-list', 'commands.queue-get', 'commands.queue-cancel']) {
+      const operationMethod = session.operation(operation).method
+      const url = session.url(operation, parameters)
+      assert.equal((await anonymous.fetch(url, { method: operationMethod })).status(), 401)
+      const denied = await viewer.call(operation, { parameters, data: operationMethod === 'POST' ? original : undefined, headers: { 'Idempotency-Key': crypto.randomUUID() } })
+      assert.equal(denied.status(), 403, await denied.text())
+    }
+    assert.equal((await status('commands.queue-list', { parameters: { nodeId: node } }, 200)).status(), 200)
+    store('queue_authorization', { anonymous: 401, viewer: 403, administrator: 200 })
+    if (process.env.NODEDANCE_QUEUE_EVIDENCE) fs.writeFileSync(process.env.NODEDANCE_QUEUE_EVIDENCE, JSON.stringify(data, null, 2) + '\n')
+    console.log('queued-command-regressions passed.')
+  } finally {
+    if (channel) await channel.close().catch(() => {})
+    if (agent) await agent.remove().catch(() => {})
+    if (anonymous) await anonymous.dispose()
+    if (viewer) await viewer.close()
+    if (session) await session.close()
+    if (core) {
+      await core.stop()
+      fs.rmSync(core.directory, { recursive: true, force: true })
+    }
+    fs.rmSync(files, { recursive: true, force: true })
+  }
+}
+
+module.exports = verify
+if (require.main === module) verify().catch(error => { console.error(error); process.exitCode = 1 })

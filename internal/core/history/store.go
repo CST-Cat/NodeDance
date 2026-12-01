@@ -46,65 +46,80 @@ type Response struct {
 }
 
 type value struct {
-	key   string
-	value float64
+	key       string
+	value     float64
+	sampledAt time.Time
 }
 
-func (s Store) AppendSnapshot(ctx context.Context, nodeID string, snapshot protocol.MetricsSnapshot, receivedAt time.Time) error {
-	if s.DB == nil || nodeID == "" || receivedAt.IsZero() {
-		return errors.New("metric history identity or timestamp is invalid")
+func (s Store) appendSnapshots(ctx context.Context, batch []snapshotWrite) error {
+	if s.DB == nil {
+		return errors.New("metric history database unavailable")
 	}
-	values := snapshotValues(snapshot)
-	if len(values) == 0 {
-		return nil
-	}
-	bucket := receivedAt.UTC().Truncate(time.Minute).Unix()
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin metric history insert: %w", err)
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `INSERT INTO metrics_minute(node_id, metric_key, bucket_at, sample_count, sample_sum, minimum, maximum)
-		VALUES(?, ?, ?, 1, ?, ?, ?)
-		ON CONFLICT(node_id, metric_key, bucket_at) DO UPDATE SET
-		sample_count=metrics_minute.sample_count+1,
-		sample_sum=metrics_minute.sample_sum+excluded.sample_sum,
-		minimum=MIN(metrics_minute.minimum, excluded.minimum), maximum=MAX(metrics_minute.maximum, excluded.maximum)`)
+	minute, err := tx.PrepareContext(ctx, `INSERT INTO metrics_minute(node_id,metric_key,bucket_at,sample_count,sample_sum,minimum,maximum)
+		VALUES(?,?,?,1,?,?,?) ON CONFLICT(node_id,metric_key,bucket_at) DO UPDATE SET
+		sample_count=metrics_minute.sample_count+1,sample_sum=metrics_minute.sample_sum+excluded.sample_sum,
+		minimum=MIN(metrics_minute.minimum,excluded.minimum),maximum=MAX(metrics_minute.maximum,excluded.maximum)`)
 	if err != nil {
-		return fmt.Errorf("prepare metric history insert: %w", err)
+		return err
 	}
-	defer stmt.Close()
+	defer minute.Close()
+	cursor, err := tx.PrepareContext(ctx, `INSERT INTO metric_sample_cursor(node_id,metric_key,sampled_at) VALUES(?,?,?) ON CONFLICT(node_id,metric_key) DO UPDATE SET sampled_at=excluded.sampled_at WHERE excluded.sampled_at!=metric_sample_cursor.sampled_at`)
+	if err != nil {
+		return err
+	}
+	defer cursor.Close()
+	for _, record := range batch {
+		if err := appendSnapshot(ctx, tx, minute, cursor, record); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit metric history batch: %w", err)
+	}
+	return nil
+}
+
+func appendSnapshot(ctx context.Context, tx *sql.Tx, minute, cursor *sql.Stmt, record snapshotWrite) error {
+	if record.node == "" || record.received.IsZero() {
+		return errors.New("metric history identity or timestamp is invalid")
+	}
+	values := snapshotValues(record.snapshot)
+	if len(values) == 0 {
+		return nil
+	}
+	bucket := record.received.UTC().Truncate(time.Minute).Unix()
 	for _, item := range values {
-		if snapshot.Host != nil && snapshot.Host.Observability != nil {
-			if metric, ok := snapshot.Host.Observability.Values[item.key]; ok {
-				result, err := tx.ExecContext(ctx, `INSERT INTO metric_sample_cursor(node_id,metric_key,sampled_at) VALUES(?,?,?) ON CONFLICT(node_id,metric_key) DO UPDATE SET sampled_at=excluded.sampled_at WHERE excluded.sampled_at!=metric_sample_cursor.sampled_at`, nodeID, item.key, metric.SampledAt.UnixNano())
-				if err != nil {
-					return err
-				}
-				n, err := result.RowsAffected()
-				if err != nil {
-					return err
-				}
-				if n == 0 {
-					continue
-				}
+		if !item.sampledAt.IsZero() {
+			fresh, err := advanceSampleCursor(ctx, cursor, record.node, item.key, item.sampledAt)
+			if err != nil {
+				return err
+			}
+			if !fresh {
+				continue
 			}
 		}
-
-		if _, err := stmt.ExecContext(ctx, nodeID, item.key, bucket, item.value, item.value, item.value); err != nil {
+		if _, err := minute.ExecContext(ctx, record.node, item.key, bucket, item.value, item.value, item.value); err != nil {
 			return fmt.Errorf("append metric history %s: %w", item.key, err)
 		}
 	}
-	if err := appendFine(ctx, tx, nodeID, snapshot, receivedAt); err != nil {
+	if err := appendFine(ctx, tx, cursor, record.node, record.snapshot, record.received); err != nil {
 		return err
 	}
-	if err := recordSnapshot(ctx, tx, nodeID, snapshot, receivedAt); err != nil {
-		return err
+	return recordSnapshot(ctx, tx, record.node, record.snapshot, record.received)
+}
+
+func advanceSampleCursor(ctx context.Context, stmt *sql.Stmt, node, key string, sampled time.Time) (bool, error) {
+	result, err := stmt.ExecContext(ctx, node, key, sampled.UnixNano())
+	if err != nil {
+		return false, err
 	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit metric history insert: %w", err)
-	}
-	return nil
+	changed, err := result.RowsAffected()
+	return changed > 0, err
 }
 
 func (s Store) Cleanup(ctx context.Context, now time.Time) error {
@@ -253,28 +268,28 @@ func (s Store) query(ctx context.Context, nodeID, resolution string, from, to ti
 
 func snapshotValues(snapshot protocol.MetricsSnapshot) []value {
 	values := make([]value, 0, 8+len(snapshot.Disk.Mounts)*2)
-	appendKnown := func(key string, status protocol.MetricStatus, v *float64) {
+	appendKnown := func(key string, status protocol.MetricStatus, v *float64, sampled time.Time) {
 		if status == protocol.MetricKnown && v != nil && finite(*v) {
-			values = append(values, value{key: key, value: *v})
+			values = append(values, value{key: key, value: *v, sampledAt: sampled})
 		}
 	}
-	appendKnown("cpu.usage_percent", snapshot.CPU.UsagePercent.Status, snapshot.CPU.UsagePercent.Value)
+	appendKnown("cpu.usage_percent", snapshot.CPU.UsagePercent.Status, snapshot.CPU.UsagePercent.Value, snapshot.CPU.UsagePercent.SampledAt)
 	if snapshot.Memory.Status == protocol.MetricKnown && snapshot.Memory.Value != nil {
 		usedPercent := snapshot.Memory.Value.UsedPercent
 		usedBytes := float64(snapshot.Memory.Value.UsedBytes)
 		if finite(usedPercent) {
-			values = append(values, value{key: "memory.used_percent", value: usedPercent})
+			values = append(values, value{key: "memory.used_percent", value: usedPercent, sampledAt: snapshot.Memory.SampledAt})
 		}
 		if finite(usedBytes) {
-			values = append(values, value{key: "memory.used_bytes", value: usedBytes})
+			values = append(values, value{key: "memory.used_bytes", value: usedBytes, sampledAt: snapshot.Memory.SampledAt})
 		}
 	}
 	if snapshot.Network.Summary.Status == protocol.MetricKnown && snapshot.Network.Summary.Value != nil {
-		appendKnown("network.received_bytes_per_second", protocol.MetricKnown, &snapshot.Network.Summary.Value.ReceivedBytesPerSecond)
-		appendKnown("network.sent_bytes_per_second", protocol.MetricKnown, &snapshot.Network.Summary.Value.SentBytesPerSecond)
+		appendKnown("network.received_bytes_per_second", protocol.MetricKnown, &snapshot.Network.Summary.Value.ReceivedBytesPerSecond, snapshot.Network.Summary.SampledAt)
+		appendKnown("network.sent_bytes_per_second", protocol.MetricKnown, &snapshot.Network.Summary.Value.SentBytesPerSecond, snapshot.Network.Summary.SampledAt)
 	}
 	for key, m := range protocol.HostNumericMetrics(snapshot.Host) {
-		appendKnown(key, m.Status, m.Value)
+		appendKnown(key, m.Status, m.Value, m.SampledAt)
 	}
 	seenMount := make(map[string]struct{}, len(snapshot.Disk.Mounts))
 	for _, mount := range snapshot.Disk.Mounts {
@@ -287,11 +302,11 @@ func snapshotValues(snapshot protocol.MetricsSnapshot) []value {
 		seenMount[mount.Mountpoint] = struct{}{}
 		prefix := "disk:" + mount.Mountpoint + ":"
 		if finite(mount.Usage.Value.UsedPercent) {
-			values = append(values, value{key: prefix + "used_percent", value: mount.Usage.Value.UsedPercent})
+			values = append(values, value{key: prefix + "used_percent", value: mount.Usage.Value.UsedPercent, sampledAt: mount.Usage.SampledAt})
 		}
 		usedBytes := float64(mount.Usage.Value.UsedBytes)
 		if finite(usedBytes) {
-			values = append(values, value{key: prefix + "used_bytes", value: usedBytes})
+			values = append(values, value{key: prefix + "used_bytes", value: usedBytes, sampledAt: mount.Usage.SampledAt})
 		}
 	}
 	return values

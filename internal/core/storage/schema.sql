@@ -617,3 +617,32 @@ CREATE TABLE IF NOT EXISTS file_share_requests (
  revoked INTEGER NOT NULL DEFAULT 0,
  UNIQUE(owner_id,request_id)
 );
+
+CREATE TABLE IF NOT EXISTS queued_host_commands (
+ node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+ job_id TEXT NOT NULL,
+ agent_id TEXT NOT NULL,
+ actor_id INTEGER NOT NULL,
+ key_hash TEXT NOT NULL,
+ agent_key TEXT NOT NULL,
+ request_hash TEXT NOT NULL,
+ command_blob BLOB,
+ ttl_seconds INTEGER NOT NULL,
+ status TEXT NOT NULL CHECK (status IN ('queued','dispatching','received','running','succeeded','failed','timed_out','cancelled','expired','unknown')),
+ attempts INTEGER NOT NULL DEFAULT 0,
+ created_at INTEGER NOT NULL,
+ expires_at INTEGER NOT NULL,
+ dispatch_until INTEGER NOT NULL DEFAULT 0,
+ updated_at INTEGER NOT NULL,
+ due_at INTEGER NOT NULL,
+ result_json TEXT NOT NULL DEFAULT '',
+ reason TEXT NOT NULL DEFAULT '',
+ ack_pending INTEGER NOT NULL DEFAULT 0,
+ ack_at INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(node_id,job_id),
+ UNIQUE(node_id,key_hash)
+);
+
+CREATE INDEX IF NOT EXISTS queued_commands_due ON queued_host_commands(due_at) WHERE due_at>0;
+CREATE INDEX IF NOT EXISTS queued_commands_history ON queued_host_commands(node_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS queued_commands_cleanup ON queued_host_commands(updated_at) WHERE due_at=0;

@@ -15,13 +15,17 @@ import (
 )
 
 func (s *Server) agentHost(ctx context.Context, nodeID string, req protocol.HostRequest) (protocol.HostResponse, error) {
-	c := s.agentConnectionForNode(nodeID)
-	if c == nil || !c.capabilityEnabled(protocol.CapabilityHost) {
-		return protocol.HostResponse{}, errors.New("Agent host control unavailable")
+	response, _, err := s.sendAgentHost(ctx, s.agentConnectionForNode(nodeID), req)
+	return response, err
+}
+
+func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req protocol.HostRequest) (protocol.HostResponse, bool, error) {
+	if c == nil || !c.capabilityEnabled(protocol.CapabilityHost) || c.ctx.Err() != nil {
+		return protocol.HostResponse{}, false, errors.New("Agent host control unavailable")
 	}
 	id, err := newContainerStreamRequestID()
 	if err != nil {
-		return protocol.HostResponse{}, err
+		return protocol.HostResponse{}, false, err
 	}
 	waiter := make(chan protocol.HostResponse, 1)
 	c.hostMu.Lock()
@@ -30,22 +34,22 @@ func (s *Server) agentHost(ctx context.Context, nodeID string, req protocol.Host
 	}
 	if len(c.hostWaiters) >= 16 {
 		c.hostMu.Unlock()
-		return protocol.HostResponse{}, errors.New("host request limit reached")
+		return protocol.HostResponse{}, false, errors.New("host request limit reached")
 	}
 	c.hostWaiters[id] = waiter
 	c.hostMu.Unlock()
 	defer func() { c.hostMu.Lock(); delete(c.hostWaiters, id); c.hostMu.Unlock() }()
 	data, _ := json.Marshal(req)
 	if !s.enqueueContainerStream(c, protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeHostRequest, Generation: c.generation, RequestID: id, Payload: data}) {
-		return protocol.HostResponse{}, errors.New("Agent channel busy")
+		return protocol.HostResponse{}, false, errors.New("Agent channel busy")
 	}
 	select {
 	case response := <-waiter:
-		return response, nil
+		return response, true, nil
 	case <-ctx.Done():
-		return protocol.HostResponse{}, ctx.Err()
+		return protocol.HostResponse{}, true, ctx.Err()
 	case <-c.ctx.Done():
-		return protocol.HostResponse{}, errors.New("Agent disconnected; retry with the same idempotency key")
+		return protocol.HostResponse{}, true, errors.New("Agent disconnected; retry with the same idempotency key")
 	}
 }
 func (s *Server) handleHostResponse(c *agentConnection, e protocol.Envelope) error {
@@ -71,6 +75,10 @@ func (s *Server) handleHostAPI(w http.ResponseWriter, r *http.Request, current *
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"), "/")
 	if !strings.HasPrefix(r.URL.Path, "/api/v1/nodes/") || len(parts) < 2 || (parts[1] != "agent-settings" && parts[1] != "diagnostics" && parts[1] != "commands") {
 		return false
+	}
+	if parts[1] == "commands" && len(parts) >= 3 && parts[2] == "queue" {
+		s.handleQueuedCommands(w, r, current, parts[0], parts[3:])
+		return true
 	}
 	if !validUUID(parts[0]) || len(parts) > 3 {
 		http.NotFound(w, r)
