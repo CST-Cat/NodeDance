@@ -27,6 +27,7 @@ const (
 	queueResultWindow   = 24 * time.Hour
 	queueRetention      = 7 * 24 * time.Hour
 	queueSendWindow     = 3 * time.Second
+	queueInFlight       = "('dispatching','received','running')"
 	queueActiveStatuses = "('queued','dispatching','received','running')"
 	queuedViewColumns   = `node_id,job_id,status,attempts,created_at,updated_at,expires_at,reason,result_json,ack_at`
 )
@@ -288,9 +289,32 @@ type dueCommand struct {
 }
 
 func (s *Server) dueQueuedCommands(ctx context.Context) ([]dueCommand, error) {
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT node_id,job_id,agent_id,agent_key,request_hash,status,command_blob,attempts,actor_id,expires_at,dispatch_until,updated_at,ack_pending,
-		EXISTS(SELECT 1 FROM agent_devices a WHERE a.id=q.agent_id AND a.node_id=q.node_id AND a.revoked_at IS NULL)
-		FROM queued_host_commands q WHERE due_at>0 AND due_at<=? ORDER BY due_at LIMIT 128`, s.now().UnixNano())
+	s.agentConnectionsMu.Lock()
+	connections := make([]*agentConnection, 0, len(s.agentConnections))
+	for _, connection := range s.agentConnections {
+		connections = append(connections, connection)
+	}
+	s.agentConnectionsMu.Unlock()
+	devices := make([]string, 0, len(connections))
+	for _, connection := range connections {
+		if connection.capabilityEnabled(protocol.CapabilityCommandQueue) && connection.capabilityEnabled(protocol.CapabilityHost) {
+			devices = append(devices, connection.agentID)
+		}
+	}
+	available, err := json.Marshal(devices)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().UnixNano()
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT q.node_id,q.job_id,q.agent_id,q.agent_key,q.request_hash,q.status,q.command_blob,q.attempts,q.actor_id,
+		q.expires_at,q.dispatch_until,q.updated_at,q.ack_pending,a.id IS NOT NULL
+		FROM queued_host_commands q LEFT JOIN agent_devices a ON a.id=q.agent_id AND a.node_id=q.node_id AND a.revoked_at IS NULL
+		WHERE q.due_at>0 AND q.due_at<=? AND (
+			a.id IS NULL OR
+			CASE WHEN q.ack_pending THEN q.updated_at+? WHEN q.status='queued' THEN q.expires_at ELSE q.expires_at+? END <=? OR
+			(q.agent_id IN (SELECT value FROM json_each(?)) AND (q.status!='queued' OR NOT EXISTS (
+				SELECT 1 FROM queued_host_commands previous WHERE previous.node_id=q.node_id AND previous.agent_id=q.agent_id AND previous.status IN `+queueInFlight+`)))
+		) ORDER BY q.due_at,q.created_at LIMIT 128`, now, int64(queueResultWindow), int64(queueResultWindow), now, string(available))
 	if err != nil {
 		return nil, err
 	}
@@ -341,12 +365,12 @@ func (s *Server) runQueuedCommands() {
 				if len(tracked) == cap(done) {
 					break
 				}
-				if tracked[job.id] {
+				if tracked[job.node] {
 					continue
 				}
-				tracked[job.id] = true
+				tracked[job.node] = true
 				active.Go(func() {
-					defer func() { done <- job.id }()
+					defer func() { done <- job.node }()
 					if err := s.processQueuedCommand(ctx, job); err != nil && ctx.Err() == nil {
 						log.Printf("NodeDance command queue update: %v", err)
 					}
@@ -440,7 +464,9 @@ func (s *Server) dispatchQueuedCommand(ctx context.Context, job dueCommand, c *a
 		deadline = expires
 	}
 	claimed, err := tx.ExecContext(ctx, `UPDATE queued_host_commands SET status='dispatching',attempts=attempts+1,dispatch_until=?,updated_at=?,due_at=? WHERE node_id=? AND job_id=? AND status='queued'
-		AND EXISTS(SELECT 1 FROM agent_devices a WHERE a.id=queued_host_commands.agent_id AND a.revoked_at IS NULL)`, deadline.UnixNano(), now.UnixNano(), deadline.UnixNano(), job.node, job.id)
+		AND EXISTS(SELECT 1 FROM agent_devices a WHERE a.id=queued_host_commands.agent_id AND a.revoked_at IS NULL)
+		AND NOT EXISTS(SELECT 1 FROM queued_host_commands previous WHERE previous.node_id=queued_host_commands.node_id AND previous.agent_id=queued_host_commands.agent_id AND previous.status IN `+queueInFlight+`)`,
+		deadline.UnixNano(), now.UnixNano(), deadline.UnixNano(), job.node, job.id)
 	if err != nil {
 		return err
 	}
