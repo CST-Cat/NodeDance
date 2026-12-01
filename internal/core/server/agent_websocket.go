@@ -379,7 +379,7 @@ func (s *Server) closeAgentConnection(agentID string, expectedGeneration uint64)
 	s.agentConnectionsMu.Lock()
 	connection := s.agentConnections[agentID]
 	if connection != nil && (expectedGeneration == 0 || connection.generation == expectedGeneration) {
-		delete(s.agentConnections, agentID)
+		s.removeAgentConnectionLocked(connection)
 		connection.close()
 		closed = connection
 	}
@@ -397,7 +397,7 @@ func (s *Server) detachAgentConnection(agentID string, expectedGeneration uint64
 	var detached *agentConnection
 	s.agentConnectionsMu.Lock()
 	if connection := s.agentConnections[agentID]; connection != nil && connection.generation == expectedGeneration {
-		delete(s.agentConnections, agentID)
+		s.removeAgentConnectionLocked(connection)
 		detached = connection
 	}
 	s.agentConnectionsMu.Unlock()
@@ -410,14 +410,22 @@ func (s *Server) detachAgentConnection(agentID string, expectedGeneration uint64
 	}
 }
 
-func (s *Server) installAgentConnection(connection *agentConnection, agentID string) bool {
+func (s *Server) removeAgentConnectionLocked(connection *agentConnection) {
+	delete(s.agentConnections, connection.agentID)
+	if s.agentConnectionsByNode[connection.nodeID] == connection {
+		delete(s.agentConnectionsByNode, connection.nodeID)
+	}
+}
+
+func (s *Server) installAgentConnection(connection *agentConnection) bool {
 	s.agentConnectionsMu.Lock()
-	old := s.agentConnections[agentID]
+	old := s.agentConnections[connection.agentID]
 	if old != nil && old.generation >= connection.generation {
 		s.agentConnectionsMu.Unlock()
 		return false
 	}
-	s.agentConnections[agentID] = connection
+	s.agentConnections[connection.agentID] = connection
+	s.agentConnectionsByNode[connection.nodeID] = connection
 	s.agentConnectionsMu.Unlock()
 	if old != nil {
 		old.close()
@@ -550,7 +558,7 @@ func (s *Server) serveAgentChannel(parent context.Context, conn protocol.AgentCh
 		managed.fileTombstones = make(map[string]struct{})
 	}
 	go s.watchAgentLease(managed, lease.Identity, lease.LastSeenAt)
-	if !s.installAgentConnection(managed, identity.AgentID) {
+	if !s.installAgentConnection(managed) {
 		managed.close()
 		s.closeAgentProtocol(conn, websocket.StatusPolicyViolation, "a newer Agent connection is already active")
 		return
@@ -757,7 +765,7 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 					}
 					continue
 				}
-				_ = s.historyWriter.Append(ctx, identity.NodeID, report, receivedAt)
+				s.historyWriter.Enqueue(identity.NodeID, report, receivedAt)
 				s.metrics.Notify(identity.NodeID)
 			case protocol.TypeDocker:
 				if !connection.capabilityNegotiated(protocol.CapabilityDocker) || envelope.Sequence == 0 {

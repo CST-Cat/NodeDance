@@ -1,17 +1,12 @@
-const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net');
-const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('playwright');
+const assert=require('node:assert/strict'),fs=require('node:fs');
+const {chromium}=require('playwright'),{startCore}=require('./core-fixture.cjs');
 const {openNavigation}=require('./sidebar-navigation.cjs');
 const assertSettingsSpacing=require('./settings-spacing.cjs');
-const root=path.resolve(__dirname,'../..'),binary=path.join(root,'.build/accounts-audit-core'),artifacts=path.join(root,'.build/accounts-audit');
-fs.mkdirSync(artifacts,{recursive:true});execFileSync('go',['build','-o',binary,'./cmd/nodedance'],{cwd:root,stdio:'inherit'});
-async function freePort(){const server=net.createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;await new Promise(resolve=>server.close(resolve));return port}
 (async()=>{
- const directory=fs.mkdtempSync(path.join(os.tmpdir(),'nodedance-accounts-audit-')),base=`http://127.0.0.1:${await freePort()}`;
- const core=spawn(binary,['serve','--dev','--listen',new URL(base).host,'--data-dir',directory],{cwd:root,stdio:['ignore','pipe','pipe']});let logs='',browser,page;
- core.stdout.on('data',data=>logs+=data);core.stderr.on('data',data=>logs+=data);
+ const core=await startCore(),base=core.base;
+ let browser,page;
  try{
-  let ready=false;for(let attempt=0;attempt<100;attempt++){try{ready=(await fetch(base+'/api/v1/health')).ok}catch{}if(ready)break;if(core.exitCode!==null)throw Error(logs);await new Promise(resolve=>setTimeout(resolve,100))}assert.ok(ready);
-  const credentials=JSON.parse(fs.readFileSync(path.join(directory,'initial-admin.json'),'utf8'));
+  const credentials=core.credentials();
   browser=await chromium.launch({headless:true});const context=await browser.newContext({locale:'en-US',viewport:{width:1440,height:1000}});
 
   async function mutation(method,url,data){const csrf=(await(await context.request.get(base+'/api/v1/auth/csrf')).json()).token;return context.request.fetch(base+url,{method,headers:{Origin:base,'X-CSRF-Token':csrf},data})}
@@ -70,7 +65,7 @@ async function freePort(){const server=net.createServer();await new Promise(reso
   await page.locator('.account-trigger').click();const panel=page.locator('.account-panel');await panel.locator('.account-choice').filter({hasText:'Reader renamed'}).click();
   await page.locator('.account-switch-dialog [name=password]').fill('incorrect-password');await page.locator('.account-switch-form').getByRole('button',{name:'Switch account',exact:true}).click();await page.locator('.account-switch-dialog').getByRole('alert').waitFor();assert.equal((await(await context.request.get(base+'/api/v1/auth/me')).json()).user.role,'administrator');assert.ok(await manager.isVisible());
   await page.locator('.account-switch-dialog [name=password]').fill('reset-reader-password-long');await page.locator('.account-switch-form').getByRole('button',{name:'Switch account',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('.account-management')&&document.querySelector('.settings-sections'));
-  assert.equal((await(await context.request.get(base+'/api/v1/auth/me')).json()).user.id,reader.id);assert.equal(await page.locator('.color-field').count(),0);
+  assert.equal((await(await context.request.get(base+'/api/v1/auth/me')).json()).user.id,reader.id);assert.equal(await page.getByRole('button',{name:'Login background',exact:true}).count(),0);
   const stale=await browser.newContext({locale:'en-US'});await stale.addCookies(originalCookies);assert.equal((await stale.request.get(base+'/api/v1/auth/me')).status(),401);await stale.close();
   assert.equal((await mutation('POST','/api/v1/accounts',{username:'forged',role:'administrator'})).status(),403);
   await page.locator('[name=profileDisplayName]').fill('Reader own profile');await page.locator('.profile-form').getByRole('button',{name:/Save appearance/}).click();await page.getByRole('status').filter({hasText:'saved'}).waitFor();assert.equal((await(await context.request.get(base+'/api/v1/auth/profile')).json()).displayName,'Reader own profile');
@@ -81,6 +76,5 @@ async function freePort(){const server=net.createServer();await new Promise(reso
   assert.equal(await readerRow().getByRole('button',{name:'Delete',exact:true}).count(),0);await readerRow().getByRole('button',{name:'Edit account',exact:true}).click();await manager.locator('.account-edit-form').getByRole('button',{name:'Delete',exact:true}).click();await page.locator('dialog[aria-describedby=ui-dialog-message]').getByRole('button',{name:'Confirm',exact:true}).click();await readerRow().waitFor({state:'hidden'});
   await page.locator('.account-trigger').click();await panel.getByRole('menuitem',{name:'Sign out',exact:true}).click();await page.locator('#login-title').waitFor();assert.equal((await context.request.get(base+'/api/v1/auth/me')).status(),401);assert.equal(await page.locator('.account-panel,.account-trigger').count(),0);assert.deepEqual(errors,[]);
   console.log("audit-accounts passed.");
- }catch(error){if(page){}throw error}
- finally{if(browser)await browser.close();core.kill('SIGTERM');if(core.exitCode===null)await new Promise(resolve=>{core.once('exit',resolve);setTimeout(()=>{core.kill('SIGKILL');resolve()},5000).unref()});fs.rmSync(directory,{recursive:true,force:true})}
+ }finally{if(browser)await browser.close();await core.stop();fs.rmSync(core.directory,{recursive:true,force:true})}
 })().catch(error=>{console.error(error);process.exitCode=1});

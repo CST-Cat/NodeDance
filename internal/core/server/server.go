@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/CST-Cat/NodeDance/internal/core/geolocation"
 	"io"
 	"io/fs"
 	"log"
@@ -34,6 +34,7 @@ import (
 	coredocker "github.com/CST-Cat/NodeDance/internal/core/docker"
 	"github.com/CST-Cat/NodeDance/internal/core/domains"
 	"github.com/CST-Cat/NodeDance/internal/core/feeds"
+	"github.com/CST-Cat/NodeDance/internal/core/geolocation"
 	"github.com/CST-Cat/NodeDance/internal/core/guest"
 	corehistory "github.com/CST-Cat/NodeDance/internal/core/history"
 	coremetrics "github.com/CST-Cat/NodeDance/internal/core/metrics"
@@ -93,6 +94,7 @@ type Server struct {
 	assets                     http.Handler
 	index                      []byte
 	store                      *storage.Store
+	readBrowserSession         *sql.Stmt
 	dataDir                    string
 	development                bool
 	publicOrigin               string
@@ -136,8 +138,9 @@ type Server struct {
 	dockerRestoreFailedNodes   map[string]string
 	agentOfflineTimeout        time.Duration
 	agentSweepInterval         time.Duration
-	agentConnectionsMu         sync.Mutex
+	agentConnectionsMu         sync.RWMutex
 	agentConnections           map[string]*agentConnection
+	agentConnectionsByNode     map[string]*agentConnection
 	agentLifecycleMu           sync.Mutex
 	agentClosing               bool
 	agentContext               context.Context
@@ -308,6 +311,7 @@ func New(version string, options Options) (*Server, error) {
 		agentOfflineTimeout:       options.AgentOfflineTimeout,
 		agentSweepInterval:        options.AgentSweepInterval,
 		agentConnections:          make(map[string]*agentConnection),
+		agentConnectionsByNode:    make(map[string]*agentConnection),
 		agentLeaseWatchers:        make(map[string]*agentConnection),
 		containerStreamSlots:      make(chan struct{}, 64),
 		terminals:                 newTerminalStreamManager(),
@@ -411,6 +415,11 @@ func New(version string, options Options) (*Server, error) {
 		log.Printf("NodeDance subscription recovery failed: %v", err)
 		s.feeds = nil
 	}
+	s.readBrowserSession, err = store.Reader().PrepareContext(context.Background(), readBrowserSessionSQL)
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("prepare browser session query: %w", err)
+	}
 	s.agentContext, s.agentCancel = context.WithCancel(context.Background())
 	s.shareUploadSlots = make(chan struct{}, 4)
 	s.shareLimiter = newLoginLimiter(10, 10*time.Minute, s.now)
@@ -512,10 +521,11 @@ func (s *Server) Close() error {
 	}
 	s.agentLifecycleMu.Unlock()
 	s.agentConnectionsMu.Lock()
-	for agentID, connection := range s.agentConnections {
+	for _, connection := range s.agentConnections {
 		connection.close()
-		delete(s.agentConnections, agentID)
 	}
+	clear(s.agentConnections)
+	clear(s.agentConnectionsByNode)
 	s.agentConnectionsMu.Unlock()
 	s.agentWait.Wait()
 	s.clearAllImageCredentials()
@@ -524,6 +534,9 @@ func (s *Server) Close() error {
 	s.clearAllContainerCreateSpecs()
 	if s.agents != nil {
 		_ = s.agents.MarkAllOffline(context.Background())
+	}
+	if s.readBrowserSession != nil {
+		_ = s.readBrowserSession.Close()
 	}
 	return s.store.Close()
 }
@@ -849,14 +862,10 @@ func (s *Server) dispatchDueServiceProbes(ctx context.Context) error {
 }
 
 func (s *Server) agentConnectionForNode(nodeID string) *agentConnection {
-	s.agentConnectionsMu.Lock()
-	defer s.agentConnectionsMu.Unlock()
-	for _, connection := range s.agentConnections {
-		if connection.nodeID == nodeID {
-			return connection
-		}
-	}
-	return nil
+	s.agentConnectionsMu.RLock()
+	connection := s.agentConnectionsByNode[nodeID]
+	s.agentConnectionsMu.RUnlock()
+	return connection
 }
 
 func isMetricsTelemetryRead(r *http.Request) bool {

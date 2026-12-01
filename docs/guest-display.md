@@ -4,6 +4,8 @@ Multi-node file transfer and retry remain private Core operations. The separate 
 
 Guest mode is an optional read-only presentation of explicitly published Core data. It is disabled by default: node status, metric fields, nodes, services and history are all unselected. On the login page, visitors must choose **Guest mode** before the browser requests display data. The public entry endpoint only reports whether guest mode is enabled. The explicit `#/guest` URL enters the same public view and restores it on refresh; browser Back/Forward between guest and management rechecks the administrator session. Direct callers can access published data without pressing the button; Core's publication policy, not a browser flag, enforces the boundary.
 
+Core can publish a current metric snapshot while its history sample waits in the persistence queue. Prolonged storage contention can leave gaps in configured public history. 最新指标可在对应历史样本落库前发布；存储长期阻塞时，已公开的历史曲线可能出现缺口。
+
 ## Configure / 配置
 
 The login entry uses a dedicated display-window icon, distinct from node inventory. In Web, open **Settings → Public access**, select the display fields and specific nodes/services, and enter separate public names. Private names, notes and URLs are never copied into the public response. Save the settings, then preview the saved guest view. Enable guest mode when the selection is ready. Both preview and anonymous output use the same Core projection, including when the preview is requested with an administrator session.

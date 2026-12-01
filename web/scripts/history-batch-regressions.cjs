@@ -1,7 +1,101 @@
 const assert = require('node:assert/strict')
+const { spawn } = require('node:child_process')
+const { once } = require('node:events')
 const fs = require('node:fs')
-const { startCore, signIn, eventually, sqlite } = require('./core-fixture.cjs')
+const { startCore, signIn, eventually, sleep, sqlite } = require('./core-fixture.cjs')
 const protocolAgent = require('./protocol-agent.cjs')
+
+async function holdSQLiteWriter(database) {
+  const lock = spawn('python3', ['-u', '-c', `import select, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('BEGIN IMMEDIATE')
+    print('ready', flush=True)
+    select.select([sys.stdin], [], [], 10)
+    db.rollback()`, database], { stdio: ['pipe', 'pipe', 'inherit'] })
+  const exited = once(lock, 'close')
+  const [ready] = await Promise.race([once(lock.stdout, 'data'), exited.then(() => [])])
+  assert.equal(ready?.toString().trim(), 'ready')
+  return async () => {
+    assert.equal(lock.exitCode, null, 'SQLite writer lock exited before the observation')
+    lock.stdin.end()
+    assert.deepEqual(await exited, [0, null])
+  }
+}
+
+async function historyWriteLock(core, session, agent, values) {
+  const jobId = 'fixture-history-lock'
+  const response = session.call('commands.get', { parameters: { nodeId: agent.nodeId, jobId } })
+  const request = await agent.receiveType('host_request')
+  assert.equal(request.payload.action, 'commands.get')
+  assert.equal(request.payload.jobId, jobId)
+  const unlock = await holdSQLiteWriter(core.database)
+  const deadline = 800
+  let resultWhileLocked, responseStarted, lockReleased
+  try {
+    agent.sequence++
+    const metric = await agent.metrics({ cpuPercent: 73 })
+    assert.equal(metric.status(), 204, await metric.text())
+    const stamp = new Date().toISOString()
+    responseStarted = performance.now()
+    const posted = await agent.post({ type: 'host_response', sequence: 0, requestId: request.requestId, payload: { status: 200,
+      job: { id: jobId, status: 'succeeded', startedAt: stamp, finishedAt: stamp, exitCode: 0, output: 'history-lock\n', truncated: false } } })
+    assert.equal(posted.status(), 204, await posted.text())
+    resultWhileLocked = await Promise.race([response.then(reply => ({ reply, ms: performance.now() - responseStarted })),
+      sleep(Math.max(0, deadline - (performance.now() - responseStarted))).then(() => null)])
+  } finally {
+    lockReleased = performance.now()
+    await unlock()
+  }
+  const result = await response
+  const body = await result.json()
+  if (resultWhileLocked) assert.ok(resultWhileLocked.ms <= deadline)
+  assert.equal(result.status(), 200)
+  assert.equal(body.job.status, 'succeeded')
+  assert.equal(body.job.output, 'history-lock\n')
+  const persisted = await eventually(() => values().find(row => row[0] === agent.nodeId && row[1] === 2), 'History did not drain after the writer lock was released')
+  assert.deepEqual(persisted.slice(1), [2, 123, 50, 73])
+  const observed = { deadline_ms: deadline, returned_while_locked: !!resultWhileLocked, response_ms: resultWhileLocked?.ms ?? null,
+    observed_before_unlock_ms: lockReleased - responseStarted, history_sample_persisted_once: true }
+  if (process.env.NODEDANCE_HISTORY_LOCK_EVIDENCE) fs.writeFileSync(process.env.NODEDANCE_HISTORY_LOCK_EVIDENCE, JSON.stringify(observed, null, 2) + '\n')
+  assert.ok(resultWhileLocked, 'An already dispatched command response was blocked by history persistence')
+  return observed
+}
+
+async function saturatedHistoryQueue(core, session, agent, values) {
+  const offered = 300
+  const first = Date.now() - 1000
+  const priorCount = values().find(row => row[0] === agent.nodeId)[1]
+  const unlock = await holdSQLiteWriter(core.database)
+  let shutdown
+  try {
+    for (let index = 0; index < offered; index++) {
+      agent.sequence++
+      const report = await agent.metrics({ cpuPercent: index % 100, at: new Date(first + index).toISOString() })
+      assert.equal(report.status(), 204, await report.text())
+    }
+    const latest = await eventually(async () => {
+      const snapshot = await session.call('nodes.metrics', { parameters: { nodeId: agent.nodeId } })
+      if (!snapshot.ok()) return false
+      const data = await snapshot.json()
+      return data.sequence === agent.sequence && data.metrics.cpu.usagePercent.value === 99
+    }, 'A full history queue suppressed live metrics', 20, 25)
+    assert.equal(latest, true)
+    assert.equal(values().find(row => row[0] === agent.nodeId)[1], priorCount, 'History wrote through an exclusive writer fixture')
+    shutdown = core.stop()
+    await sleep(30)
+  } finally {
+    await unlock()
+  }
+  await shutdown
+  assert.equal(core.process.exitCode, 0)
+  const logged = core.logs.match(/metric history queue full: (\d+) snapshots were not queued/)
+  assert.ok(logged, 'History queue drops were not logged')
+  const dropped = Number(logged[1])
+  assert.ok(dropped >= offered - 272 && dropped <= offered - 256, `Unexpected queue overflow count: ${dropped}`)
+  const stored = values().find(row => row[0] === agent.nodeId)[1] - priorCount
+  assert.equal(stored + dropped, offered, 'Graceful shutdown did not drain the admitted samples')
+  return { offered, stored, dropped, newest_snapshot_visible: true, graceful_drain_verified: true }
+}
 
 async function verify() {
   const core = await startCore()
@@ -10,7 +104,8 @@ async function verify() {
   try {
     session = await signIn(core.base, core.credentials())
     for (let index = 0; index < 5; index++) {
-      agents.push(await protocolAgent({ session, displayName: `History batch fixture ${index}` }))
+      agents.push(await protocolAgent({ session, displayName: `History batch fixture ${index}`,
+        capabilities: ['agent.heartbeat.v1', 'agent.os-permissions.v1', 'agent.metrics.v2', 'agent.host.v1'] }))
     }
     await Promise.all(agents.map(agent => agent.open()))
     const sampled = Date.now() - 60
@@ -56,7 +151,9 @@ async function verify() {
       return result.length === 5 && result
     }, 'A later report did not recover after the history transaction failed')
     for (const row of recovered) assert.deepEqual(row.slice(1), [1, 50, 50, 50])
-    const evidence = { nodes: agents.length, offered_per_node: 4, expected_per_node: 3, expected_minimum: 10, expected_maximum: 40, expected_mean: 30, rolled_samples: 15, cleanup_repeated_count: 15, after_short_retention: 0, healthy_nodes_during_write_failure: 4, heartbeats_during_write_failure: 5, same_timestamp_report_recovered: true }
+    const locked = await historyWriteLock(core, session, agents[0], values)
+    const saturation = await saturatedHistoryQueue(core, session, agents[0], values)
+    const evidence = { nodes: agents.length, offered_per_node: 4, expected_per_node: 3, expected_minimum: 10, expected_maximum: 40, expected_mean: 30, rolled_samples: 15, cleanup_repeated_count: 15, after_short_retention: 0, healthy_nodes_during_write_failure: 4, heartbeats_during_write_failure: 5, same_timestamp_report_recovered: true, history_lock: locked, history_queue_saturation: saturation }
     if (process.env.NODEDANCE_HISTORY_EVIDENCE) fs.writeFileSync(process.env.NODEDANCE_HISTORY_EVIDENCE, JSON.stringify(evidence, null, 2) + '\n')
     console.log('history-batch-regressions passed.')
   } finally {

@@ -324,6 +324,9 @@ func (s *Server) clearCookies(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{Name: csrfCookieName, Value: "", Path: "/", Secure: !s.development, HttpOnly: false, SameSite: http.SameSiteStrictMode, MaxAge: -1, Expires: time.Unix(1, 0)})
 }
 
+const readBrowserSessionSQL = `SELECT s.id, s.csrf_digest, s.created_at, s.last_seen_at, s.user_agent, s.remote_addr, EXISTS(SELECT 1 FROM persistent_sessions p WHERE p.session_id=s.id), u.id, u.role, u.username, u.display_name
+	FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_digest=? AND u.enabled=1`
+
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, touch bool) (*session, bool) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
@@ -333,8 +336,7 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tou
 	ctx := r.Context()
 	var current session
 	var created, lastSeen int64
-	err = s.store.Reader().QueryRowContext(ctx, `SELECT s.id, s.csrf_digest, s.created_at, s.last_seen_at, s.user_agent, s.remote_addr, EXISTS(SELECT 1 FROM persistent_sessions p WHERE p.session_id=s.id), u.id, u.role, u.username, u.display_name
-		FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_digest=? AND u.enabled=1`, digest).Scan(&current.ID, &current.CSRFDigest, &created, &lastSeen, &current.UserAgent, &current.RemoteAddr, &current.Persistent, &current.UserID, &current.Role, &current.Username, &current.DisplayName)
+	err = s.readBrowserSession.QueryRowContext(ctx, digest).Scan(&current.ID, &current.CSRFDigest, &created, &lastSeen, &current.UserAgent, &current.RemoteAddr, &current.Persistent, &current.UserID, &current.Role, &current.Username, &current.DisplayName)
 	if err != nil {
 		return nil, false
 	}

@@ -3,7 +3,7 @@ module.exports = async function assertSettingsLayout(page) {
   const root = page.locator('.personal-settings');
   await root.waitFor();
   await page.evaluate(() => document.fonts.ready);
-  const controls = await root.evaluate(root => ['.theme-options [role="group"]', '#personalsettings-field-1', '.parameter-select button', '.color-field .parameter-control > div > button'].map(selector => {
+  const controls = await root.evaluate(root => ['.theme-options [role="group"]', '#personalsettings-field-1', 'button[aria-label="Language"]', 'button[aria-label="Login background"]'].map(selector => {
     const element = root.querySelector(selector);
     if (!element) throw Error('Missing appearance control: ' + selector);
     const rect = element.getBoundingClientRect();

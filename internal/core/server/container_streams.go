@@ -446,7 +446,7 @@ func (s *Server) authorizeContainerStream(ctx context.Context, request browserCo
 	if request.kind == protocol.StreamStats && (!selected.Container.Running || selected.Container.Paused || selected.Container.Restarting) {
 		return state, view, nil, errContainerStreamUnavailable
 	}
-	connection := s.activeAgentConnectionForNode(request.nodeID)
+	connection := s.agentConnectionForNode(request.nodeID)
 	if connection == nil || connection.generation != view.ActiveGeneration || !connection.capabilityEnabled(protocol.CapabilityContainerStreams) || connection.ctx == nil || connection.ctx.Err() != nil {
 		return state, view, nil, errContainerStreamUnavailable
 	}
@@ -456,17 +456,6 @@ func (s *Server) authorizeContainerStream(ctx context.Context, request browserCo
 func containerStreamDockerViewAvailable(view coredocker.View) bool {
 	return view.AgentOnline && !view.DataStale && view.DockerSnapshotFresh &&
 		view.DockerAvailability == protocol.DockerAvailabilityAvailable
-}
-
-func (s *Server) activeAgentConnectionForNode(nodeID string) *agentConnection {
-	s.agentConnectionsMu.Lock()
-	defer s.agentConnectionsMu.Unlock()
-	for _, connection := range s.agentConnections {
-		if connection.nodeID == nodeID {
-			return connection
-		}
-	}
-	return nil
 }
 
 func (s *Server) enqueueContainerStream(connection *agentConnection, envelope protocol.Envelope) bool {
