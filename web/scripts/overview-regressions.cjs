@@ -21,7 +21,7 @@ module.exports=async function({context,base,node,headers,artifacts,catalog}){
  await page.route('**'+routes['files.stat'].replace('{nodeId}',node)+'?*',route=>{const requested=new URL(route.request().url()).searchParams.get('path')||'/';route.fulfill({json:{...fileEntry(requested==='/'?'':requested.split('/').pop()),path:requested}})})
  await page.route('**'+routes['nodes.preferences'].replace('{nodeId}',node),route=>route.fulfill({json:{preferences:[]}}))
  await page.routeWebSocket('**'+routes['dashboard.watch'],ws=>{source=ws;emitSamples=()=>ws.send(JSON.stringify({type:'node_metrics',nodeId:node,metrics:snapshot()}));emitSamples()})
- async function theme(mode){const response=await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:originalAppearance.displayName,backgroundColor:originalAppearance.backgroundColor,theme:mode}});assert.equal(response.status(),200)}
+ async function theme(mode){const response=await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:originalAppearance.displayName,backgroundMode:originalAppearance.backgroundMode,theme:mode}});assert.equal(response.status(),200)}
  try{
   await page.goto(base+'/#/nodes');const card=page.locator('.vps-card[data-node-id="'+node+'"]');await card.waitFor();const info=page.getByTestId('overview-host-info');await page.waitForFunction(()=>!!document.querySelector('.overview-context dd')?.textContent&&document.querySelector('.overview-context dd').textContent!=='—')
   assert.equal(await info.locator('.context-heading > button').getAttribute('aria-pressed'),'false','Core initially selected')

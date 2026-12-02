@@ -43,8 +43,6 @@ export interface HeroSectionProps {
   media?: ReactNode;
   /** Small facts under your own content, such as the version and license. */
   meta?: string[];
-  /** Kept for compatibility; highlighted phrases render as plain text. */
-  highlight?: string;
   className?: string;
 }
 

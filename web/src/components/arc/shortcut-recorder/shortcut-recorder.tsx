@@ -169,11 +169,6 @@ export const ShortcutKbd = forwardRef<HTMLElement, ShortcutKbdProps>(function Sh
   return <kbd ref={ref} {...props} className={[styles.kbd, className].filter(Boolean).join(" ")} data-size={size} data-pressed={pressed || undefined}>{children}</kbd>;
 });
 ShortcutKbd.displayName = "ShortcutKbd";
-/** @deprecated Renamed to `ShortcutKbd` so it never clashes with the `kbd` component's `Kbd` in a shared index.ts. */
-export const Kbd = ShortcutKbd;
-/** @deprecated Renamed to `ShortcutKbdProps`. */
-export type KbdProps = ShortcutKbdProps;
-
 export interface ShortcutKeysProps {
   shortcut: string;
   platform?: Platform;

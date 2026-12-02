@@ -2021,7 +2021,6 @@
   "operations.field.probes": "probes",
   "operations.field.intervalMinutes": "intervalMinutes",
   "operations.field.deleteConfirmationId": "deleteConfirmationId",
-  "operations.field.backgroundColor": "backgroundColor",
   "operations.field.jobId": "jobId",
   "operations.field.unread": "unread",
   "operations.field.from": "from",

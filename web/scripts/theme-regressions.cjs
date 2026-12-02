@@ -4,7 +4,7 @@ function luminance(color,under='#ffffff'){const c=channels(color),b=channels(und
 function contrast(a,b){const x=luminance(a,b),y=luminance(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05)}
 module.exports=async function({page,context,base,headers,artifacts,catalog}){
  const original=await(await context.request.get(base+'/api/v1/public/appearance')).json()
- async function theme(value){const r=await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:original.displayName,backgroundColor:original.backgroundColor,theme:value}});assert.equal(r.status(),200)}
+ async function theme(value){const r=await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:original.displayName,backgroundMode:original.backgroundMode,theme:value}});assert.equal(r.status(),200)}
  const enrollment=catalog.operations.find(o=>o.name==='agents.enrollment'),deletion=catalog.operations.find(o=>o.name==='nodes.delete');assert.ok(enrollment&&deletion)
  const accepted=await context.request.fetch(base+enrollment.path,{method:enrollment.method,headers,data:{displayName:'Theme layout fixture',coreUrl:base}});assert.equal(accepted.status(),201);const fixtureNode=(await accepted.json()).nodeId
  const errors=[];page.on('pageerror',e=>errors.push(e.message))

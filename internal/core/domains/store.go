@@ -76,9 +76,6 @@ func New(db *sql.DB, now func() time.Time, issuer Issuer, secretKey []byte) (*St
 	if s.issuer == nil {
 		s.issuer = &acmeIssuer{store: s}
 	}
-	if err := s.migrateSecrets(); err != nil {
-		return nil, err
-	}
 	return s, nil
 }
 
@@ -101,7 +98,7 @@ func (s *Store) open(aad string, sealed []byte) ([]byte, error) {
 		return nil, nil
 	}
 	if !bytes.HasPrefix(sealed, []byte(sealedPrefix)) {
-		return nil, errors.New("secret is not encrypted at rest; the startup migration did not run")
+		return nil, errors.New("secret is not in the current encrypted storage format")
 	}
 	body := sealed[len(sealedPrefix):]
 	if len(body) < s.aead.NonceSize() {
@@ -114,68 +111,6 @@ func (s *Store) open(aad string, sealed []byte) ([]byte, error) {
 	return plain, nil
 }
 
-func (s *Store) migrateSecrets() error {
-	migrations := []struct {
-		query  string
-		update string
-		aad    string
-	}{
-		{
-			query:  `SELECT id, token FROM certificate_dns_providers`,
-			update: `UPDATE certificate_dns_providers SET token=? WHERE id=?`,
-			aad:    aadDNSProviderToken,
-		},
-		{
-			query:  `SELECT id, key_pem FROM managed_certificates`,
-			update: `UPDATE managed_certificates SET key_pem=? WHERE id=?`,
-			aad:    aadCertificateKey,
-		},
-		{
-			query:  `SELECT id, key_pem FROM certificate_accounts`,
-			update: `UPDATE certificate_accounts SET key_pem=? WHERE id=?`,
-			aad:    aadACMEAccountKey,
-		},
-	}
-	for _, m := range migrations {
-		rows, err := s.db.Query(m.query)
-		if err != nil {
-			return err
-		}
-		type pending struct {
-			id    string
-			value []byte
-		}
-		var batch []pending
-		for rows.Next() {
-			var id string
-			var value []byte
-			if err := rows.Scan(&id, &value); err != nil {
-				rows.Close()
-				return err
-			}
-			if len(value) == 0 || bytes.HasPrefix(value, []byte(sealedPrefix)) {
-				continue
-			}
-			sealed, err := s.seal(m.aad, value)
-			if err != nil {
-				rows.Close()
-				return err
-			}
-			batch = append(batch, pending{id: id, value: sealed})
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-		for _, item := range batch {
-			if _, err := s.db.Exec(m.update, item.value, item.id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
 func NormalizeName(name string) (string, error) {
 	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
 	wildcard := strings.HasPrefix(name, "*.")

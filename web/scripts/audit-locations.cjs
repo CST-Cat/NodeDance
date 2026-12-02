@@ -48,7 +48,7 @@ const root = path.resolve(__dirname, '../..'), artifacts = path.join(root, '.bui
   await globe('/#/global-overview',undefined,view=>view.waitForFunction(expected=>document.querySelectorAll('[style*="anchor-name: --cobe-fleet-US-"]').length===expected,placedCities));
   const appearance=await(await context.request.get(base+'/api/v1/public/appearance')).json();
   for(const [theme,width] of [['light',1440],['dark',390]]){
-   await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:appearance.displayName,backgroundColor:appearance.backgroundColor,theme}});
+   await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:appearance.displayName,backgroundMode:appearance.backgroundMode,theme}});
    const viewport={width,height:1000};await page.setViewportSize(viewport);await globe('/?city-visual='+theme+'-'+width+'#/global-overview',viewport,async view=>assert.ok(await view.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)));
 
    await page.reload();await editor.getByRole('button',{name:'Location source',exact:true}).waitFor();

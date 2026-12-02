@@ -65,7 +65,7 @@ const root=path.resolve(__dirname,'../..'),artifacts=path.join(root,'.build/glob
   assert.equal(await page.evaluate(()=>window.__cobeAudit.created),3,'Pointer interaction preserves the renderer');
   const appearance=await(await context.request.get(base+'/api/v1/public/appearance')).json();
   for(const [theme,width] of [['light',1440],['dark',390]]){
-   assert.equal((await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:appearance.displayName,backgroundColor:appearance.backgroundColor,theme}})).status(),200);
+   assert.equal((await context.request.put(base+'/api/v1/settings/appearance',{headers,data:{displayName:appearance.displayName,backgroundMode:appearance.backgroundMode,theme}})).status(),200);
    await page.setViewportSize({width,height:1100});await page.reload({waitUntil:'domcontentloaded',timeout:60000});await page.locator(`.global-orbit[data-marker-count="${placeCount}"]`).waitFor();await page.locator('.global-node-card').waitFor();
    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
    const geometry=await page.locator('.global-layout').evaluate(el=>{const map=el.children[0].getBoundingClientRect(),side=el.children[1].getBoundingClientRect();return{map:map.toJSON(),side:side.toJSON()}});

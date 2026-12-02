@@ -2021,7 +2021,6 @@
   "operations.field.probes": "探测",
   "operations.field.intervalMinutes": "刷新间隔（分钟）",
   "operations.field.deleteConfirmationId": "删除确认标识",
-  "operations.field.backgroundColor": "背景颜色",
   "operations.field.jobId": "更新任务标识",
   "operations.field.unread": "仅未读",
   "operations.field.from": "起始时间",
