@@ -184,6 +184,72 @@ async function verify() {
     }
     assert.equal((await status('commands.queue-list', { parameters: { nodeId: node } }, 200)).status(), 200)
     store('queue_authorization', { anonymous: 401, viewer: 403, administrator: 200 })
+
+    const history = await protocolAgent({ session, displayName: 'Durable history capacity fixture', capabilities: channelCaps })
+    try {
+      const [[retained]] = sqlite(core.database, 'SELECT COUNT(*) FROM queued_host_commands')
+      const time = Date.now() * 1e6
+      sqlite(core.database, `WITH RECURSIVE fill(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM fill WHERE n<?)
+        INSERT INTO queued_host_commands(node_id,job_id,agent_id,actor_id,key_hash,agent_key,request_hash,ttl_seconds,status,created_at,expires_at,updated_at,due_at)
+        SELECT ?,'fixture-'||n,?,1,'fixture-'||n,'','',120,'cancelled',?,?,?,0 FROM fill`,
+      [5000 - retained, history.nodeId, history.agentId, time, time, time])
+      const sameIntent = caseSpec('queue-after-cleanup')
+      const retryKey = crypto.randomUUID()
+      await enqueue(history.nodeId, sameIntent, retryKey, 429)
+      sqlite(core.database, "UPDATE queued_host_commands SET updated_at=? WHERE node_id=? AND job_id='fixture-1'", [time - 8 * 24 * 3600 * 1e9, history.nodeId])
+      const admitted = await (await enqueue(history.nodeId, sameIntent, retryKey)).json()
+      const repeated = await (await enqueue(history.nodeId, sameIntent, retryKey)).json()
+      assert.equal(repeated.id, admitted.id)
+      assert.deepEqual(sqlite(core.database, "SELECT job_id FROM queued_host_commands WHERE node_id=? AND job_id IN ('fixture-1','fixture-2')", [history.nodeId]), [['fixture-2']])
+      assert.deepEqual(sqlite(core.database, 'SELECT COUNT(*) FROM queued_host_commands'), [[5000]])
+      store('queue_history_admission_cleanup', { full_rejected_http: 429, aged_reclaimed: 1, fresh_history_preserved: true, resumed_http: 202, replay_same_job: true })
+    } finally {
+      sqlite(core.database, 'DELETE FROM queued_host_commands WHERE node_id=?', [history.nodeId])
+      await history.close().catch(() => {})
+    }
+
+    const queuePeers = []
+    try {
+      for (let index = 0; index < 5; index++) {
+        queuePeers.push(await protocolAgent({ session, displayName: `Durable scheduling fixture ${index}`, capabilities: channelCaps }))
+      }
+      const hot = queuePeers.slice(0, 4)
+      const cold = queuePeers[4]
+      for (const [index, peer] of hot.entries()) {
+        for (let offset = 0; offset < 32; offset++) {
+          await enqueue(peer.nodeId, caseSpec(`scheduler-hot-${index}-${offset}`))
+        }
+      }
+      const coldJob = await (await enqueue(cold.nodeId, caseSpec('scheduler-cold'))).json()
+      const withPeers = `node_id IN (${queuePeers.map(() => '?').join(',')})`
+      const readyAt = Date.now() + 2000
+      sqlite(core.database, `UPDATE queued_host_commands SET due_at=? WHERE ${withPeers}`, [readyAt * 1e6, ...queuePeers.map(peer => peer.nodeId)])
+      await Promise.all(queuePeers.map(async peer => {
+        await peer.open()
+        await peer.heartbeat()
+      }))
+      assert.ok(Date.now() < readyAt, 'scheduling fixture did not bring all peers online before the shared due time')
+      const submissions = await Promise.all(queuePeers.map(async peer => {
+        const frame = await peer.receiveType('host_request')
+        assert.equal(frame.payload.action, 'commands.queue-submit')
+        const [claimed] = sqlite(core.database, 'SELECT job_id,dispatch_until FROM queued_host_commands WHERE node_id=? AND status=?', [peer.nodeId, 'dispatching'])
+        assert.ok(claimed)
+        const [jobId, dispatchUntil] = claimed
+        const end = new Date().toISOString()
+        const sent = await peer.post({ type: 'host_response', requestId: frame.requestId, payload: {
+          status: 200, job: { id: jobId,
+            requestHash: frame.payload.requestHash, status: 'succeeded', startedAt: end, finishedAt: end, exitCode: 0, output: 'fixture', truncated: false },
+        } })
+        assert.equal(sent.status(), 204, await sent.text())
+        return { dispatchUntil, jobId }
+      }))
+      const dispatchSpread = (submissions[4].dispatchUntil - Math.min(...submissions.slice(0, 4).map(x => x.dispatchUntil))) / 1e6
+      assert.equal(submissions[4].jobId, coldJob.id)
+      assert.ok(dispatchSpread < 200, `cold node missed the same scheduler turn: ${dispatchSpread} ms`)
+      store('queue_candidate_fairness', { hot_nodes: 4, jobs_per_hot_node: 32, cold_nodes: 1, cold_dispatch_delay_from_first_hot_ms: dispatchSpread })
+    } finally {
+      await Promise.all(queuePeers.map(peer => peer.close().catch(() => {})))
+    }
     if (process.env.NODEDANCE_QUEUE_EVIDENCE) fs.writeFileSync(process.env.NODEDANCE_QUEUE_EVIDENCE, JSON.stringify(data, null, 2) + '\n')
     console.log('queued-command-regressions passed.')
   } finally {

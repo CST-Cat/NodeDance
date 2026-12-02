@@ -29,6 +29,7 @@ const (
 	queueSendWindow     = 3 * time.Second
 	queueInFlight       = "('dispatching','received','running')"
 	queueActiveStatuses = "('queued','dispatching','received','running')"
+	queueExpiredHistory = "due_at=0 AND updated_at<?"
 	queuedViewColumns   = `node_id,job_id,status,attempts,created_at,updated_at,expires_at,reason,result_json,ack_at`
 )
 
@@ -221,8 +222,24 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 	if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM queued_host_commands WHERE status IN `+queueActiveStatuses+`), (SELECT COUNT(*) FROM queued_host_commands WHERE status IN `+queueActiveStatuses+` AND node_id=?), (SELECT COUNT(*) FROM queued_host_commands)`, nodeID).Scan(&all, &node, &retained); err != nil {
 		return empty, err
 	}
-	if all >= queueGlobal || node >= queuePerNode || retained >= queueHistory {
+	if all >= queueGlobal || node >= queuePerNode {
 		return empty, errQueueLimit
+	}
+	if retained >= queueHistory {
+		needed := int64(retained - queueHistory + 1)
+		removed, err := tx.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE rowid IN (
+			SELECT rowid FROM queued_host_commands WHERE `+queueExpiredHistory+` ORDER BY updated_at,rowid LIMIT ?
+		)`, now.Add(-queueRetention).UnixNano(), needed)
+		if err != nil {
+			return empty, err
+		}
+		count, err := removed.RowsAffected()
+		if err != nil {
+			return empty, err
+		}
+		if count < needed {
+			return empty, errQueueLimit
+		}
 	}
 	seed, err := newContainerStreamRequestID()
 	if err != nil {
@@ -306,15 +323,24 @@ func (s *Server) dueQueuedCommands(ctx context.Context) ([]dueCommand, error) {
 		return nil, err
 	}
 	now := s.now().UnixNano()
-	rows, err := s.store.Reader().QueryContext(ctx, `SELECT q.node_id,q.job_id,q.agent_id,q.agent_key,q.request_hash,q.status,q.command_blob,q.attempts,q.actor_id,
-		q.expires_at,q.dispatch_until,q.updated_at,q.ack_pending,a.id IS NOT NULL
+	rows, err := s.store.Reader().QueryContext(ctx, `WITH ranked AS (
+		SELECT q.node_id,q.job_id,q.due_at,q.created_at,a.id IS NOT NULL AS agent_active,
+			ROW_NUMBER() OVER (PARTITION BY q.node_id ORDER BY q.due_at,q.created_at,q.job_id) AS node_rank
 		FROM queued_host_commands q LEFT JOIN agent_devices a ON a.id=q.agent_id AND a.node_id=q.node_id AND a.revoked_at IS NULL
 		WHERE q.due_at>0 AND q.due_at<=? AND (
 			a.id IS NULL OR
 			CASE WHEN q.ack_pending THEN q.updated_at+? WHEN q.status='queued' THEN q.expires_at ELSE q.expires_at+? END <=? OR
 			(q.agent_id IN (SELECT value FROM json_each(?)) AND (q.status!='queued' OR NOT EXISTS (
 				SELECT 1 FROM queued_host_commands previous WHERE previous.node_id=q.node_id AND previous.agent_id=q.agent_id AND previous.status IN `+queueInFlight+`)))
-		) ORDER BY q.due_at,q.created_at LIMIT 128`, now, int64(queueResultWindow), int64(queueResultWindow), now, string(available))
+		)
+	), candidates AS (
+		SELECT node_id,job_id,due_at,created_at,agent_active FROM ranked WHERE node_rank=1
+		ORDER BY due_at,created_at,job_id LIMIT 128
+	)
+	SELECT q.node_id,q.job_id,q.agent_id,q.agent_key,q.request_hash,q.status,q.command_blob,q.attempts,q.actor_id,
+		q.expires_at,q.dispatch_until,q.updated_at,q.ack_pending,candidates.agent_active
+	FROM candidates JOIN queued_host_commands q USING(node_id,job_id)
+	ORDER BY candidates.due_at,candidates.created_at,candidates.job_id`, now, int64(queueResultWindow), int64(queueResultWindow), now, string(available))
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +373,7 @@ func (s *Server) runQueuedCommands() {
 		case key := <-done:
 			delete(tracked, key)
 		case <-retention.C:
-			if _, err := s.store.DB.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE due_at=0 AND updated_at<?`, s.now().Add(-queueRetention).UnixNano()); err != nil && ctx.Err() == nil {
+			if _, err := s.store.DB.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE `+queueExpiredHistory, s.now().Add(-queueRetention).UnixNano()); err != nil && ctx.Err() == nil {
 				log.Printf("NodeDance command queue retention: %v", err)
 			}
 		case <-ticker.C:

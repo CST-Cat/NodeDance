@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net')
 const {spawn,spawnSync}=require('node:child_process'),{request}=require('playwright')
-const root=path.resolve(__dirname,'../..'),binary=path.join(root,'.build/nodedance'),agentBinary=path.join(root,'.build/nodedance-agent')
+const root=path.resolve(__dirname,'../..'),binary=path.resolve(root,process.env.TEST_CORE_BINARY??'.build/nodedance'),agentBinary=path.join(root,'.build/nodedance-agent')
 const sleep=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds))
 async function freePort(){const listener=net.createServer();await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));const port=listener.address().port;await new Promise(resolve=>listener.close(resolve));return port}
 async function stop(child){if(!child||child.exitCode!==null||child.signalCode!==null)return;child.kill('SIGTERM');await Promise.race([new Promise(resolve=>child.once('exit',resolve)),sleep(8000)]);if(child.exitCode===null&&child.signalCode===null){child.kill('SIGKILL');await new Promise(resolve=>child.once('exit',resolve))}}
