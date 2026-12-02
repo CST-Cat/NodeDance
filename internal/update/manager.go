@@ -951,7 +951,10 @@ func (m *Manager) agentOnline(ctx context.Context, target Target, previous uint6
 	if err != nil || address.User != nil || address.Host == "" || address.Scheme != "https" && !(address.Scheme == "http" && config.Development && net.ParseIP(address.Hostname()) != nil && net.ParseIP(address.Hostname()).IsLoopback()) {
 		return 0, false
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := &http.Transport{
+		Proxy:           http.ProxyFromEnvironment,
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+	}
 	defer transport.CloseIdleConnections()
 	if config.CAFile != "" {
 		raw, err := os.ReadFile(config.CAFile)
@@ -965,14 +968,15 @@ func (m *Manager) agentOnline(ctx context.Context, target Target, previous uint6
 		if !roots.AppendCertsFromPEM(raw) {
 			return 0, false
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		transport.TLSClientConfig.RootCAs = roots
 	}
-	client := &http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	request, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(config.Server, "/")+"/api/v1/agents/identity", nil)
 	if err != nil {
 		return 0, false
 	}
 	request.Header.Set("Authorization", "Bearer "+config.Credential)
+	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", "NodeDance")
 	response, err := client.Do(request)
 	if err != nil {
