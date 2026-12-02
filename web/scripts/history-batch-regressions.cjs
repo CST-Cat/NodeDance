@@ -72,6 +72,7 @@ async function saturatedHistoryQueue(core, session, agent, values) {
       agent.sequence++
       const report = await agent.metrics({ cpuPercent: index % 100, at: new Date(first + index).toISOString() })
       assert.equal(report.status(), 204, await report.text())
+      if (index < 2) await sleep(25)
     }
     const latest = await eventually(async () => {
       const snapshot = await session.call('nodes.metrics', { parameters: { nodeId: agent.nodeId } })
@@ -88,10 +89,9 @@ async function saturatedHistoryQueue(core, session, agent, values) {
   }
   await shutdown
   assert.equal(core.process.exitCode, 0)
-  const logged = core.logs.match(/metric history queue full: (\d+) snapshots were not queued/)
-  assert.ok(logged, 'History queue drops were not logged')
-  const dropped = Number(logged[1])
-  assert.ok(dropped >= offered - 272 && dropped <= offered - 256, `Unexpected queue overflow count: ${dropped}`)
+  const dropped = [...core.logs.matchAll(/metric history queue full: (\d+) snapshots were not queued/g)]
+    .reduce((total, match) => total + Number(match[1]), 0)
+  assert.ok(dropped >= offered - 288 && dropped <= offered - 256, `Unexpected queue overflow count: ${dropped}`)
   const stored = values().find(row => row[0] === agent.nodeId)[1] - priorCount
   assert.equal(stored + dropped, offered, 'Graceful shutdown did not drain the admitted samples')
   return { offered, stored, dropped, newest_snapshot_visible: true, graceful_drain_verified: true }
@@ -111,7 +111,8 @@ async function verify() {
     const sampled = Date.now() - 60
     const send = async (value, offset) => {
       const at = new Date(sampled + offset).toISOString()
-      await Promise.all(agents.map(agent => agent.report({ cpuPercent: value, at })))
+      const mutate = snapshot => { snapshot.network.summary.value.receivedBytesPerSecond = value * 100 }
+      await Promise.all(agents.map(agent => agent.report({ cpuPercent: value, at, mutate })))
     }
     await send(10, 0)
     await send(10, 0)
@@ -123,6 +124,8 @@ async function verify() {
       return result.length === 5 && result.every(row => row[1] >= 3) && result
     }, 'Concurrent history writes were not persisted')
     for (const row of rows) assert.deepEqual(row.slice(1), [3, 90, 10, 40])
+    const fine = sqlite(core.database, `SELECT node_id,SUM(sample_count),SUM(sample_sum),MIN(minimum),MAX(maximum) FROM metrics_fine WHERE metric_key='network.received_bytes_per_second' GROUP BY node_id ORDER BY node_id`)
+    assert.deepEqual(fine, rows.map(([node]) => [node, 3, 9000, 1000, 4000]))
     sqlite(core.database, 'UPDATE metrics_minute SET bucket_at=bucket_at-33*86400')
     const retain = await session.call('monitoring.configure', { data: { retentionDays: 90 } })
     assert.equal(retain.status(), 204, await retain.text())

@@ -765,7 +765,7 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 					}
 					continue
 				}
-				s.historyWriter.Enqueue(identity.NodeID, report, receivedAt)
+				s.historyWriter.Enqueue(identity.NodeID, report, receivedAt, len(envelope.Payload))
 				s.metrics.Notify(identity.NodeID)
 			case protocol.TypeDocker:
 				if !connection.capabilityNegotiated(protocol.CapabilityDocker) || envelope.Sequence == 0 {

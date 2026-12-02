@@ -4,6 +4,7 @@
 
 ### English
 
+- Coalesce same-bucket metric history under sustained load and batch cursor and bucket writes in bounded transactions.
 - Select one due durable command per node before applying the scheduler's candidate limit. When the queue history is full, allow admission to reclaim the expired rows needed for a new command.
 - Node line types (`kvm`, `nat`, `homelab`) are detected by the Agent at installation — homelab from desktop chassis or wireless, nat from container virtualization, kvm only with a public address on an interface (shared CGNAT, benchmarking and documentation ranges never count), otherwise unlabeled — and editable in node settings; direct transfers prune the attempt chain by the pair of labels — unlabeled or `kvm ↔ kvm` pairs keep the full order, `nat` pairs without a declared port and any `homelab` side start at TCP punch, and Core relay is recommended for `nat ↔ homelab` or `homelab ↔ homelab` pairs.
 - Support automatic bounded tar.gz packaging and validated atomic extraction for directory peer transfers; regular files stream unchanged. Unify transfer bandwidth as decimal MB/s across the contract and clients.
@@ -17,6 +18,7 @@
 
 ### 简体中文
 
+- 高频监控下合并同桶样本，在有界事务内批量写入监控历史和去重游标。
 - 耐久命令的调度候选先按节点各取一项，再应用总候选数限制。历史表已满时，新作业的受理事务可回收腾位所需的过期记录。
 - 节点线路类型（`kvm`、`nat`、`homelab`）由 Agent 安装时自动识别——桌面机箱或无线为 `homelab`，容器虚拟化为 `nat`，仅网卡直接持有公网地址才判 `kvm`（共享 CGNAT、基准测试与文档网段一律不计入），其余不猜测保持未标注——并可在节点设置中修改；直连传输按标签组合裁剪尝试链——未标注或 `kvm ↔ kvm` 保持完整顺序，未声明端口的 `nat` 组合与任意 `homelab` 组合直接从 TCP 同时打开开始，`nat ↔ homelab` 与 `homelab ↔ homelab` 组合建议使用 Core 中继。
 - 文件夹对传自动进行有界 tar.gz 打包、校验和原子解包，普通文件保持原始传输；契约与客户端统一使用可带小数的 MB/s 限速。

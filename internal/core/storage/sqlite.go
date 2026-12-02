@@ -66,12 +66,17 @@ func Open(ctx context.Context, directory string) (*Store, error) {
 	query.Add("_pragma", "busy_timeout(5000)")
 	query.Add("_pragma", "foreign_keys(1)")
 	query.Add("_pragma", "synchronous(FULL)")
-	query.Add("_pragma", "cache_size(-2048)")
 	query.Add("_pragma", "mmap_size(0)")
 	query.Add("_pragma", "temp_store(FILE)")
 	query.Add("_pragma", "cache_spill(1)")
-	query.Add("_pragma", "wal_autocheckpoint(256)")
-	query.Add("_pragma", "journal_size_limit(1048576)")
+	query.Add("_pragma", "wal_autocheckpoint(2048)")
+	query.Add("_pragma", "journal_size_limit(8388608)")
+	readQuery := make(url.Values, len(query)+1)
+	for key, values := range query {
+		readQuery[key] = append([]string(nil), values...)
+	}
+	query.Set("_txlock", "immediate")
+	query.Add("_pragma", "cache_size(-16384)")
 	dsnURL.RawQuery = query.Encode()
 	db, err := sql.Open("sqlite", dsnURL.String())
 	if err != nil {
@@ -96,10 +101,7 @@ func Open(ctx context.Context, directory string) (*Store, error) {
 	if err := initializeCurrentSchema(ctx, db); err != nil {
 		return fail(err)
 	}
-	readQuery := make(url.Values, len(query)+1)
-	for key, values := range query {
-		readQuery[key] = append([]string(nil), values...)
-	}
+	readQuery.Add("_pragma", "cache_size(-2048)")
 	readQuery.Add("_pragma", "query_only(1)")
 	readDSN := url.URL{Scheme: "file", Path: filepath.ToSlash(databasePath), RawQuery: readQuery.Encode()}
 	readDB, err := sql.Open("sqlite", readDSN.String())
