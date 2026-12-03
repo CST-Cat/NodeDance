@@ -167,7 +167,7 @@ Alert rule, channel and maintenance-window deletion remain private operations an
 
 Concurrent Web mutations share CSRF token discovery while retaining independent cancellation and timeouts. A session change cancels token waiters and prevents an older token response from replacing the new session token. 并发写请求共享 CSRF 令牌获取，仍保留各自的取消和超时；会话变化会取消旧等待，旧响应不能覆盖新令牌。
 
-Every authenticated request reads current session validity and account role through a prepared statement on the SQLite query-only pool. Session activity is refreshed at intervals of up to one second, bounded by one percent of the idle timeout. Refreshes use a conditional update, and subsequent requests observe committed revocations. 每次认证请求通过 SQLite 只读连接池上的预备语句查询最新会话和角色。活跃时间更新间隔最多一秒且不超过闲置期限的百分之一。更新校验已有时间戳，提交后的会话撤销会在后续请求中生效。
+Every authenticated request reads current session validity and account role through a prepared statement on the SQLite query-only pool. Session activity is refreshed at intervals of up to one second, bounded by one percent of the idle timeout. Concurrent requests that read the same session activity timestamp can share one conditional update. Later requests observe committed revocations. 每次认证请求通过 SQLite 只读连接池上的预备语句查询最新会话和角色。活跃时间更新间隔最多一秒且不超过闲置期限的百分之一。读到同一会话和同一活跃时间的并发请求可以共用一次条件更新。已提交的撤销对后续请求立即生效。
 
 The browser regression opens the compact resource-metric selector, compares its options with Core, verifies selection drafts do not change the saved policy, saves and reloads the selection, and restores the fixture policy. It separately checks the actual 44px trigger/row and native clear-control size at desktop and narrow widths. 权限与公开投影断言继续由原有游客安全回归覆盖。
 

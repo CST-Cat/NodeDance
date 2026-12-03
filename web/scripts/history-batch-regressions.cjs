@@ -1,26 +1,7 @@
 const assert = require('node:assert/strict')
-const { spawn } = require('node:child_process')
-const { once } = require('node:events')
 const fs = require('node:fs')
-const { startCore, signIn, eventually, sleep, sqlite } = require('./core-fixture.cjs')
+const { startCore, signIn, eventually, sleep, sqlite, holdSQLiteWriter } = require('./core-fixture.cjs')
 const protocolAgent = require('./protocol-agent.cjs')
-
-async function holdSQLiteWriter(database) {
-  const lock = spawn('python3', ['-u', '-c', `import select, sqlite3, sys
-with sqlite3.connect(sys.argv[1]) as db:
-    db.execute('BEGIN IMMEDIATE')
-    print('ready', flush=True)
-    select.select([sys.stdin], [], [], 10)
-    db.rollback()`, database], { stdio: ['pipe', 'pipe', 'inherit'] })
-  const exited = once(lock, 'close')
-  const [ready] = await Promise.race([once(lock.stdout, 'data'), exited.then(() => [])])
-  assert.equal(ready?.toString().trim(), 'ready')
-  return async () => {
-    assert.equal(lock.exitCode, null, 'SQLite writer lock exited before the observation')
-    lock.stdin.end()
-    assert.deepEqual(await exited, [0, null])
-  }
-}
 
 async function historyWriteLock(core, session, agent, values) {
   const jobId = 'fixture-history-lock'

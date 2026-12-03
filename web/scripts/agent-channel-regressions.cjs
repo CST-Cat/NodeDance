@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),crypto=require('node:crypto')
 const {request}=require('playwright')
-const {startCore,signIn,eventually}=require('./core-fixture.cjs'),protocolAgent=require('./protocol-agent.cjs')
+const {startCore,signIn,eventually,sqlite,holdSQLiteWriter}=require('./core-fixture.cjs'),protocolAgent=require('./protocol-agent.cjs')
 module.exports=async function agentChannel(){
  const core=await startCore();let session,agent,other
  try{
@@ -31,6 +31,20 @@ module.exports=async function agentChannel(){
   await eventually(async()=>(await agent.channelStatus())===410,'Core kept the channel open after a forged generation');assert.equal((await metrics()).metrics.cpu.usagePercent.value,37);await agent.open()
   await agent.report({cpuPercent:41});await eventually(async()=>(await metrics()).metrics.cpu.usagePercent.value===41,'Valid report after rejection was not accepted')
   other=await protocolAgent({session,displayName:'Channel neighbour fixture'});await other.open();await other.report({cpuPercent:19})
+  const heartbeatSequence=node=>sqlite(core.database,'SELECT heartbeat_sequence FROM nodes WHERE id=?',[node.nodeId])[0][0]
+  const nextSequence=other.sequence+1,unlock=await holdSQLiteWriter(core.database)
+  try{
+   const [duplicate,valid]=await Promise.all([
+    agent.post({type:'heartbeat',sequence:agent.sequence,payload:{capabilities:agent.capabilities}}),
+    other.post({type:'heartbeat',sequence:nextSequence,payload:{}}),
+   ])
+   assert.equal(duplicate.status(),204);assert.equal(valid.status(),204)
+   assert.equal(heartbeatSequence(other),other.sequence,'The accepted heartbeat is pending while the write lock is held')
+  }finally{await unlock()}
+  const heartbeatAck=await other.receiveType('heartbeat_ack');assert.equal(heartbeatAck.sequence,nextSequence)
+  assert.equal(heartbeatSequence(other),nextSequence,'A heartbeat acknowledgement follows durable commit');other.sequence=nextSequence
+  assert.equal((await agent.receiveType('heartbeat_ack')).closed,true,'A duplicate heartbeat only closes the sending channel')
+  await agent.open()
   const stranger=await request.newContext()
   try{
    const crossed=await stranger.post(agent.channel,{headers:{Authorization:'Bearer '+other.credential,'X-Channel-Sequence':'1'},data:{version:1,type:'heartbeat',generation:agent.generation,sequence:99,payload:{capabilities:agent.capabilities}}});assert.equal(crossed.status(),410,'Another Agent credential cannot write into this channel')

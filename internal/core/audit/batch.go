@@ -89,8 +89,13 @@ func (w *BatchWriter) commit(ctx context.Context, batch []batchEntry) error {
 		return err
 	}
 	defer tx.Rollback()
+	statement, err := tx.PrepareContext(ctx, insertEventSQL)
+	if err != nil {
+		return err
+	}
+	defer statement.Close()
 	for _, entry := range batch {
-		if _, err := tx.ExecContext(ctx, insertEventSQL, entry.args...); err != nil {
+		if _, err := statement.ExecContext(ctx, entry.args...); err != nil {
 			return err
 		}
 	}

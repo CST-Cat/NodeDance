@@ -95,6 +95,8 @@ type Server struct {
 	index                      []byte
 	store                      *storage.Store
 	readBrowserSession         *sql.Stmt
+	sessionRefreshMu           sync.Mutex
+	sessionRefreshes           map[sessionRefreshKey]*sessionRefresh
 	dataDir                    string
 	development                bool
 	publicOrigin               string
@@ -273,6 +275,11 @@ func New(version string, options Options) (*Server, error) {
 		_ = store.Close()
 		return nil, fmt.Errorf("prune unavailable guest resources: %w", err)
 	}
+	agentRepository, err := agents.NewRepository(context.Background(), store.DB, store.Reader(), options.Now)
+	if err != nil {
+		_ = store.Close()
+		return nil, err
+	}
 	s := &Server{
 		guestSlots:                make(chan struct{}, 4),
 		guestLimiter:              newGuestLimiter(options.Now),
@@ -281,6 +288,7 @@ func New(version string, options Options) (*Server, error) {
 		assets:                    newAssetHandler(files),
 		index:                     index,
 		store:                     store,
+		sessionRefreshes:          make(map[sessionRefreshKey]*sessionRefresh),
 		requestSlots:              make(chan struct{}, options.MaxConcurrentRequests),
 		agentRequestSlots:         make(chan struct{}, maxConcurrentAgentRequests),
 		agentChannelSlots:         make(chan struct{}, maxConcurrentAgentChannels),
@@ -296,7 +304,7 @@ func New(version string, options Options) (*Server, error) {
 		websocketCheckInterval:    options.WebSocketCheckInterval,
 		now:                       options.Now,
 		hashSetupPassword:         auth.HashPassword,
-		agents:                    agents.NewRepository(store.DB, store.Reader(), options.Now),
+		agents:                    agentRepository,
 		metrics:                   coremetrics.NewStore(),
 		countries:                 geolocation.New(),
 		history:                   &corehistory.Store{DB: store.DB},
@@ -462,6 +470,8 @@ func New(version string, options Options) (*Server, error) {
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("agent-offline-sweeper", s.agentOfflineSweeper)
 	s.agentWait.Add(1)
+	go s.runBackgroundWorker("agent-heartbeat-writer", func() { s.agents.RunHeartbeatWriter(s.agentContext) })
+	s.agentWait.Add(1)
 	go s.runBackgroundWorker("command-queue", s.runQueuedCommands)
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("history-retention", s.historyRetentionWorker)
@@ -534,6 +544,7 @@ func (s *Server) Close() error {
 	s.clearAllContainerCreateSpecs()
 	if s.agents != nil {
 		_ = s.agents.MarkAllOffline(context.Background())
+		_ = s.agents.Close()
 	}
 	if s.readBrowserSession != nil {
 		_ = s.readBrowserSession.Close()

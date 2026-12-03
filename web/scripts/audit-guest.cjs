@@ -1,6 +1,7 @@
 const {selectValue}=require('./arc-controls.cjs')
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net'),crypto=require('node:crypto')
 const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('playwright')
+const {sqlite}=require('./core-fixture.cjs')
 const root=path.resolve(__dirname,'../..'),binary=path.join(root,'.build/nodedance'),artifacts=path.join(root,'.build/guest-audit')
 fs.mkdirSync(artifacts,{recursive:true})
 async function freePort(){const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p}
@@ -20,11 +21,19 @@ async function freePort(){const s=net.createServer();await new Promise(r=>s.list
   assert.equal(terminalLogin.status(),200)
   const terminalCookies=await terminal.cookies()
   assert.equal(terminalCookies.find(c=>c.name==='nodedance_session').expires,-1)
-  assert.equal((await terminal.request.get(base+'/api/v1/auth/me')).status(),200)
+  const sessionCatalog=await(await terminal.request.get(base+'/api/v1/operations')).json()
+  const sessionsPath=sessionCatalog.operations.find(operation=>operation.name==='sessions.list').path
+  const terminalSession=(await(await terminal.request.get(base+sessionsPath)).json()).sessions.find(session=>session.current)
+  assert.ok(terminalSession)
+  const database=path.join(directory,'nodedance.sqlite')
+  const [[priorActivity]]=sqlite(database,'UPDATE browser_sessions SET last_seen_at=last_seen_at-2000000000 WHERE id=? RETURNING last_seen_at',[terminalSession.id])
+  const readTerminal=actor=>Promise.all(Array.from({length:8},()=>actor.request.get(base+'/api/v1/auth/me')))
+  assert.ok((await readTerminal(terminal)).every(response=>response.status()===200),'Concurrent activity shares renewal of a valid persistent session')
+  assert.ok(sqlite(database,'SELECT last_seen_at FROM browser_sessions WHERE id=?',[terminalSession.id])[0][0]>priorActivity)
   const terminalToken=(await terminalLogin.json()).csrfToken
   assert.equal((await terminal.request.post(base+'/api/v1/auth/logout',{headers:{Origin:base,'X-CSRF-Token':terminalToken}})).status(),204)
   const revokedTerminal=await browser.newContext({locale:'en-US'});await revokedTerminal.addCookies(terminalCookies)
-  assert.equal((await revokedTerminal.request.get(base+'/api/v1/auth/me')).status(),401)
+  assert.ok((await readTerminal(revokedTerminal)).every(response=>response.status()===401),'Concurrent use of a revoked session must fail')
   await revokedTerminal.close();await terminal.close()
   for(const rejectedAttempts of [1,2]){
    const recovery=await browser.newContext({locale:'en-US',viewport:{width:390,height:1000}})

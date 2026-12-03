@@ -1,5 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net')
 const {spawn,spawnSync}=require('node:child_process'),{request}=require('playwright')
+const {once}=require('node:events')
 const root=path.resolve(__dirname,'../..'),binary=path.resolve(root,process.env.TEST_CORE_BINARY??'.build/nodedance'),agentBinary=path.join(root,'.build/nodedance-agent')
 const sleep=milliseconds=>new Promise(resolve=>setTimeout(resolve,milliseconds))
 async function freePort(){const listener=net.createServer();await new Promise(resolve=>listener.listen(0,'127.0.0.1',resolve));const port=listener.address().port;await new Promise(resolve=>listener.close(resolve));return port}
@@ -46,6 +47,22 @@ print(json.dumps(rows))`,database,statement,JSON.stringify(parameters)],{encodin
  assert.equal(result.status,0,result.stderr)
  return JSON.parse(result.stdout)
 }
+async function holdSQLiteWriter(database) {
+ const lock=spawn('python3',['-u','-c',`import select, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute('BEGIN IMMEDIATE')
+    print('ready', flush=True)
+    select.select([sys.stdin], [], [], 10)
+    db.rollback()`,database],{stdio:['pipe','pipe','inherit']})
+ const exited=once(lock,'close')
+ const [ready]=await Promise.race([once(lock.stdout,'data'),exited.then(()=>[])])
+ assert.equal(ready?.toString().trim(),'ready')
+ return async()=>{
+  assert.equal(lock.exitCode,null,'SQLite writer lock exited before the observation')
+  lock.stdin.end()
+  assert.deepEqual(await exited,[0,null])
+ }
+}
 function fileContains(file,needle){
  const data=fs.readFileSync(file)
  return data.includes(Buffer.from(needle,'utf8'))
@@ -59,4 +76,4 @@ function directoryContains(directory,needle){
  }
  return found
 }
-module.exports={root,binary,agentBinary,sleep,freePort,stop,eventually,startCore,runCore,signIn,sqlite,fileContains,directoryContains}
+module.exports={root,binary,agentBinary,sleep,freePort,stop,eventually,startCore,runCore,signIn,sqlite,holdSQLiteWriter,fileContains,directoryContains}

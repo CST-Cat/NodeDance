@@ -327,6 +327,53 @@ func (s *Server) clearCookies(w http.ResponseWriter) {
 const readBrowserSessionSQL = `SELECT s.id, s.csrf_digest, s.created_at, s.last_seen_at, s.user_agent, s.remote_addr, EXISTS(SELECT 1 FROM persistent_sessions p WHERE p.session_id=s.id), u.id, u.role, u.username, u.display_name
 	FROM browser_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_digest=? AND u.enabled=1`
 
+type sessionRefreshKey struct {
+	id       string
+	lastSeen int64
+}
+
+type sessionRefresh struct {
+	done chan struct{}
+	err  error
+}
+
+func (s *Server) refreshSession(ctx context.Context, key sessionRefreshKey, now time.Time) (bool, error) {
+	for ctx.Err() == nil {
+		s.sessionRefreshMu.Lock()
+		pending := s.sessionRefreshes[key]
+		if pending == nil {
+			pending = &sessionRefresh{done: make(chan struct{})}
+			s.sessionRefreshes[key] = pending
+			s.sessionRefreshMu.Unlock()
+
+			result, err := s.store.DB.ExecContext(ctx, `UPDATE browser_sessions SET last_seen_at=? WHERE id=? AND last_seen_at=?`, now.UnixNano(), key.id, key.lastSeen)
+			if err != nil && ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			pending.err = err
+			s.sessionRefreshMu.Lock()
+			delete(s.sessionRefreshes, key)
+			close(pending.done)
+			s.sessionRefreshMu.Unlock()
+			if err != nil {
+				return false, err
+			}
+			changed, _ := result.RowsAffected()
+			return changed != 0, nil
+		}
+		s.sessionRefreshMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-pending.done:
+			if !errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
+				return false, pending.err
+			}
+		}
+	}
+	return false, ctx.Err()
+}
+
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, touch bool) (*session, bool) {
 	cookie, err := r.Cookie(sessionCookieName)
 	if err != nil || cookie.Value == "" {
@@ -352,11 +399,11 @@ func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, tou
 	}
 	refreshInterval := min(time.Second, s.idleTimeout/100)
 	if touch && (age >= refreshInterval || age < 0) {
-		result, err := s.store.DB.ExecContext(ctx, `UPDATE browser_sessions SET last_seen_at=? WHERE id=? AND last_seen_at=?`, now.UnixNano(), current.ID, lastSeen)
+		changed, err := s.refreshSession(ctx, sessionRefreshKey{current.ID, lastSeen}, now)
 		if err != nil {
 			return nil, false
 		}
-		if changed, _ := result.RowsAffected(); changed != 0 {
+		if changed {
 			current.LastSeenAt = now
 			s.setSessionCookie(w, cookie.Value, current.Persistent)
 		}

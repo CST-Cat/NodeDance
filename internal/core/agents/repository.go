@@ -28,9 +28,11 @@ var (
 )
 
 type Repository struct {
-	db     *sql.DB
-	reader *sql.DB
-	now    func() time.Time
+	db         *sql.DB
+	reader     *sql.DB
+	readLease  *sql.Stmt
+	now        func() time.Time
+	heartbeats heartbeatWriter
 }
 
 type Enrollment struct {
@@ -72,11 +74,19 @@ type StaleLease struct {
 	Generation uint64
 }
 
-func NewRepository(db, reader *sql.DB, now func() time.Time) *Repository {
+func NewRepository(ctx context.Context, db, reader *sql.DB, now func() time.Time) (*Repository, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Repository{db: db, reader: reader, now: now}
+	readLease, err := reader.PrepareContext(ctx, `SELECT last_seen_at FROM nodes WHERE id=? AND connection_generation=? AND status='online'`)
+	if err != nil {
+		return nil, fmt.Errorf("prepare active Agent lease query: %w", err)
+	}
+	return &Repository{db: db, reader: reader, readLease: readLease, now: now, heartbeats: newHeartbeatWriter(db)}, nil
+}
+
+func (r *Repository) Close() error {
+	return r.readLease.Close()
 }
 
 func (r *Repository) CreateEnrollment(ctx context.Context, displayName, remote string, actor sql.NullInt64, assets ...protocol.NodeAsset) (Enrollment, error) {
@@ -332,38 +342,6 @@ func (r *Repository) BeginConnection(ctx context.Context, authenticated Identity
 	return Lease{Identity: identity, RotationCommitted: rotationCommitted, LastSeenAt: now}, nil
 }
 
-func (r *Repository) AcceptHeartbeat(ctx context.Context, identity Identity, generation, sequence uint64, offlineAfter time.Duration, capabilities []string) (time.Time, error) {
-	if generation == 0 || sequence == 0 {
-		return time.Time{}, ErrStaleConnection
-	}
-	now := r.now()
-	cutoff := now.Add(-offlineAfter).UnixNano()
-	query := `UPDATE nodes SET heartbeat_sequence=?, last_seen_at=?, updated_at=?`
-	arguments := []any{sequence, now.UnixNano(), now.UnixNano()}
-	if capabilities != nil {
-		if len(capabilities) > 32 {
-			return time.Time{}, errors.New("Agent capability report exceeds protocol limit")
-		}
-		encoded, err := json.Marshal(capabilities)
-		if err != nil {
-			return time.Time{}, fmt.Errorf("encode Agent capabilities: %w", err)
-		}
-		query += `, capabilities_json=?`
-		arguments = append(arguments, string(encoded))
-	}
-	query += ` WHERE id=? AND connection_generation=? AND status='online' AND heartbeat_sequence<? AND last_seen_at>?`
-	arguments = append(arguments, identity.NodeID, generation, sequence, cutoff)
-	result, err := r.db.ExecContext(ctx, query, arguments...)
-	if err != nil {
-		return time.Time{}, fmt.Errorf("record Agent heartbeat: %w", err)
-	}
-	changed, err := result.RowsAffected()
-	if err != nil || changed != 1 {
-		return time.Time{}, ErrStaleConnection
-	}
-	return now, nil
-}
-
 func (r *Repository) ExpireLease(ctx context.Context, nodeID string, generation uint64, offlineAfter time.Duration) (bool, error) {
 	if generation == 0 || offlineAfter <= 0 {
 		return false, ErrStaleConnection
@@ -384,7 +362,7 @@ func (r *Repository) ExpireLease(ctx context.Context, nodeID string, generation 
 
 func (r *Repository) ActiveLeaseLastSeen(ctx context.Context, nodeID string, generation uint64) (time.Time, bool, error) {
 	var lastSeen int64
-	err := r.reader.QueryRowContext(ctx, `SELECT last_seen_at FROM nodes WHERE id=? AND connection_generation=? AND status='online'`, nodeID, generation).Scan(&lastSeen)
+	err := r.readLease.QueryRowContext(ctx, nodeID, generation).Scan(&lastSeen)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, false, nil
 	}
