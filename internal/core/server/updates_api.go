@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/CST-Cat/NodeDance/internal/core/audit"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -16,6 +17,10 @@ import (
 
 func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 	action := strings.TrimPrefix(r.URL.Path, "/api/v1/updates/")
+	if action == "settings" {
+		s.handleUpdateBackupSettings(w, r)
+		return
+	}
 	method := http.MethodGet
 	if action == "apply" || action == "rollback" || action == "delete-backup" {
 		method = http.MethodPost
@@ -94,6 +99,73 @@ func (s *Server) handleUpdates(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(response.Status)
 	_, _ = w.Write(response.Data)
+}
+
+func (s *Server) handleAgentBackupSettings(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if _, ok := s.authenticatedAgent(w, r); ok {
+		s.writeUpdateBackupSettings(w)
+	}
+}
+
+func (s *Server) writeUpdateBackupSettings(w http.ResponseWriter) {
+	settings, err := update.ReadBackupSettings(s.dataDir)
+	if err != nil {
+		http.Error(w, "update backup settings unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, settings)
+}
+
+func (s *Server) handleUpdateBackupSettings(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.writeUpdateBackupSettings(w)
+	case http.MethodPut:
+		var settings update.BackupSettings
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		if err != nil || update.Decode(raw, &settings) != nil || settings.RetainedVersions == 0 {
+			http.Error(w, update.ErrInvalidBackupSettings.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := audit.Record(r.Context(), s.store.DB, audit.Event{OccurredAt: s.now(), Action: "update_backup_settings", Outcome: "accepted", ActorID: requestActor(r)}); err != nil {
+			http.Error(w, "cannot record update backup settings", http.StatusInternalServerError)
+			return
+		}
+		if err := update.SaveBackupSettings(s.dataDir, settings); err != nil {
+			http.Error(w, "cannot save update backup settings", http.StatusInternalServerError)
+			return
+		}
+		select {
+		case s.updateBackupChanges <- struct{}{}:
+		default:
+		}
+		writeJSON(w, http.StatusOK, settings)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) runUpdateBackupRetention() {
+	retry := time.NewTimer(0)
+	defer retry.Stop()
+	for {
+		select {
+		case <-s.agentContext.Done():
+			return
+		case <-retry.C:
+		case <-s.updateBackupChanges:
+			retry.Stop()
+		}
+		if err := update.ReconcileBackups(s.agentContext, "core", s.dataDir); err != nil && s.agentContext.Err() == nil {
+			log.Printf("Core update backup maintenance: %v", err)
+			retry.Reset(time.Minute)
+		}
+	}
 }
 func (s *Server) agentUpdate(ctx context.Context, nodeID string, rpc update.RPC) (update.Response, error) {
 	connection := s.agentConnectionForNode(nodeID)

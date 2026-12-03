@@ -98,6 +98,19 @@ Tailscale remains optional and is only queried on the deployment host. NodeDance
 
 ## 发布日志与备份管理
 
+Core 全局设置默认在 Core 和每个 Agent 上各保留最近五个可回滚版本。重复的已发布版本保留最近一次备份，源码开发构建各自占用一个备份位置。降低保留数后，超出上限的旧备份由更新器自动删除。Agent 启动时读取 Core 设置，在线时每分钟同步，并用本机缓存继续执行更新。旧备份清理保留任务日志，回滚失败的恢复材料继续保留。下载的临时安装包在更新结束后回收。原生更新在停止服务前检查安装目录的可用空间。
+
+Update backup retention defaults to five recent rollback versions on Core and on each Agent. Repeated published versions keep their newest backup, and each source development build occupies a backup slot. Lowering the limit automatically removes older backups while preserving job history and recovery materials for failed rollbacks. Agents read the Core policy at startup and refresh it every minute while connected. The updater discards downloaded installation artifacts and checks native installation space before stopping a service.
+
+Web 从「更新中心 → 更新备份保留」读取和保存设置。TUI 从连接的 Core 操作列表选择 `updates.settings` 或 `updates.configure`。CLI 使用同样的发现式操作。
+
+```sh
+nodedance call updates.settings
+nodedance call updates.configure --body '{"retainedVersions":5}'
+make build
+NODEDANCE_AUDIT_NATIVE_UPDATE=1 node web/scripts/audit-updates.cjs
+```
+
 `updates.release` 独立读取所选组件的稳定发布标签及该标签下的双语 `CHANGELOG_CORE.md`／`CHANGELOG_AGENT.md` 条目。它不执行运行环境预检、不要求 Agent 节点在线，也不依赖 GitHub REST API 配额；获取失败会返回真实错误，不能将失败伪装为空日志。Web 的更新日志与更新记录分别直接展示。
 
 工作区构建保留真实的 `dev` 版本，不伪造发布标签。已配置的本机运行环境可以从 `dev` 检查并选择稳定发布更新；正式版本间仍只比较组件稳定标签，下载校验、架构、权限、健康检查及失败恢复要求不变。

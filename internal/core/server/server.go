@@ -148,6 +148,7 @@ type Server struct {
 	agentClosing               bool
 	agentContext               context.Context
 	agentCancel                context.CancelFunc
+	updateBackupChanges        chan struct{}
 	agentWait                  sync.WaitGroup
 	agentLeaseWatchers         map[string]*agentConnection
 	containerStreamSlots       chan struct{}
@@ -481,6 +482,9 @@ func New(version string, options Options) (*Server, error) {
 	go s.runBackgroundWorker("command-queue", s.runQueuedCommands)
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("history-retention", s.historyRetentionWorker)
+	s.updateBackupChanges = make(chan struct{}, 1)
+	s.agentWait.Add(1)
+	go s.runBackgroundWorker("update-backup-retention", s.runUpdateBackupRetention)
 	s.historyWriter = corehistory.NewBatchWriter(*s.history)
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("history-writer", func() { s.historyWriter.Run(s.agentContext) })
@@ -728,6 +732,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleAgentIdentity(w, r)
+		return
+	case update.AgentBackupSettingsPath:
+		s.handleAgentBackupSettings(w, r)
 		return
 	case protocol.FileChunkDataRoute:
 		s.handleFileChunkData(w, r)

@@ -9,4 +9,5 @@ const root=path.resolve(__dirname,'../..'),artifacts=path.join(root,'.build/upda
  const page=await context.newPage(),errors=[];page.setDefaultTimeout(10000);page.on('pageerror',error=>errors.push(error.message));await page.setViewportSize({width:1440,height:1000});await page.goto(base+'/#/nodes');await page.getByRole('button',{name:'Update center',exact:true}).waitFor();
  await require('./update-center-regressions.cjs')({page,base,artifacts});assert.deepEqual(errors,[]);
  await require('./update-request-regressions.cjs')();
+ if(process.env.NODEDANCE_AUDIT_NATIVE_UPDATE==='1')await require('./update-backup-retention-regressions.cjs')();
 }finally{if(browser)await browser.close();if(core){core.kill('SIGTERM');await new Promise(resolve=>core.exitCode!==null?resolve():core.once('exit',resolve))}fs.rmSync(dir,{recursive:true,force:true})}})().catch(error=>{console.error(error);process.exitCode=1});

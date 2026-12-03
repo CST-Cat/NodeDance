@@ -93,6 +93,10 @@ func schema(value any) any {
 		}
 	}
 	switch value.(type) {
+	case update.BackupSettings:
+		versions := props["retainedVersions"].(map[string]any)
+		versions["minimum"] = 1
+		versions["default"] = update.DefaultRetainedVersions
 	case protocol.TerminalCreateRequest:
 		capabilities := props["capabilities"].(map[string]any)["properties"].(map[string]any)
 		capabilities["colorDepth"].(map[string]any)["enum"] = []any{0, 4, 8, 24}
@@ -279,6 +283,8 @@ func enrollmentSchema() any {
 func buildOperations() []Operation {
 	const node = "/api/v1/nodes/{nodeId}"
 	list := []Operation{
+		op("updates.settings", "GET", "/api/v1/updates/settings", "Read update backup retention for Core and Agents", nil),
+		op("updates.configure", "PUT", "/api/v1/updates/settings", "Set update backup retention and prune older versions", schema(update.BackupSettings{})),
 		op("updates.release", "GET", "/api/v1/updates/release", "Read published component changelog independently of the installed runtime", nil, "component", "version"),
 		op("updates.delete-backup", "POST", "/api/v1/updates/delete-backup", "Confirm deletion of a finished update backup while retaining its history", updateSchema()),
 		op("updates.check", "GET", "/api/v1/updates/check", "Check stable or dev component updates and preflight", nil, "component", "nodeId", "version"),

@@ -29,6 +29,9 @@ func describeTransport(o *Operation) {
 	if o.BodySchema != nil {
 		o.MaxBodyBytes = 16 * 1024
 	}
+	if o.Name == "updates.configure" {
+		o.MaxBodyBytes = 4096
+	}
 	if o.Name == "dashboard.save-memo" {
 		o.MaxBodyBytes = 6*dashboard.MaxMemoBytes + 1024
 	}
@@ -324,6 +327,8 @@ func describeResponse(o *Operation) {
 	}
 	wrapped := func(key string, item any) any { return responseObject([]string{key}, map[string]any{key: item}) }
 	switch o.Name {
+	case "updates.settings", "updates.configure":
+		o.ResponseSchema = schema(update.BackupSettings{})
 	case "guest.settings":
 		o.ResponseSchema = responseObject([]string{"settings", "metrics", "historyHours"}, map[string]any{"settings": schema(guest.Settings{}), "metrics": map[string]any{"type": "array", "items": schema(guest.Metric{})}, "historyHours": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}})
 	case "appearance.get", "profile.get", "profile.update":

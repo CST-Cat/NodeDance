@@ -54,6 +54,8 @@ func (m *Manager) Handle(ctx context.Context, rpc RPC) Response {
 		status = 202
 	case "delete-backup":
 		data, err = m.DeleteBackup(ctx, rpc.Request)
+	case "retain-backups":
+		data, err = m.retainBackups(ctx, rpc.Request.Component)
 	case "status":
 		if rpc.Request.JobID == "" {
 			jobs := []Job{}

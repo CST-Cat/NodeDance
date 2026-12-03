@@ -57,18 +57,8 @@ func (s *Server) handleAgentEnroll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentIdentity(w http.ResponseWriter, r *http.Request) {
-	credential, ok := authorizationCredential(r.Header.Get("Authorization"), "Bearer")
-	if !ok || !validDeviceCredential(credential) {
-		http.Error(w, "Agent credential rejected", http.StatusUnauthorized)
-		return
-	}
-	identity, err := s.agents.IdentityByCredential(r.Context(), auth.DigestToken(credential))
-	if errors.Is(err, agents.ErrUnauthorized) || errors.Is(err, agents.ErrRevoked) {
-		http.Error(w, "Agent credential rejected", http.StatusUnauthorized)
-		return
-	}
-	if err != nil {
-		http.Error(w, "identity lookup failed", http.StatusInternalServerError)
+	identity, ok := s.authenticatedAgent(w, r)
+	if !ok {
 		return
 	}
 	credentialState := "active"
@@ -76,6 +66,24 @@ func (s *Server) handleAgentIdentity(w http.ResponseWriter, r *http.Request) {
 		credentialState = "pending"
 	}
 	writeJSON(w, http.StatusOK, agentIdentityResponse{AgentID: identity.AgentID, NodeID: identity.NodeID, DisplayName: identity.DisplayName, Status: identity.Status, CredentialState: credentialState, Generation: identity.ConnectionGeneration})
+}
+
+func (s *Server) authenticatedAgent(w http.ResponseWriter, r *http.Request) (agents.Identity, bool) {
+	credential, ok := authorizationCredential(r.Header.Get("Authorization"), "Bearer")
+	if !ok || !validDeviceCredential(credential) {
+		http.Error(w, "Agent credential rejected", http.StatusUnauthorized)
+		return agents.Identity{}, false
+	}
+	identity, err := s.agents.IdentityByCredential(r.Context(), auth.DigestToken(credential))
+	if errors.Is(err, agents.ErrUnauthorized) || errors.Is(err, agents.ErrRevoked) {
+		http.Error(w, "Agent credential rejected", http.StatusUnauthorized)
+		return agents.Identity{}, false
+	}
+	if err != nil {
+		http.Error(w, "identity lookup failed", http.StatusInternalServerError)
+		return agents.Identity{}, false
+	}
+	return identity, true
 }
 
 func authorizationCredential(header, scheme string) (string, bool) {

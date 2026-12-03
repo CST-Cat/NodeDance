@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -225,7 +225,6 @@ func (m *Manager) save(job *Job, stage string) error {
 }
 func (m *Manager) finish(job *Job) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if job.Status == "succeeded" {
 		job.Progress = 1
 	}
@@ -237,6 +236,16 @@ func (m *Manager) finish(job *Job) {
 		m.jobs[job.ID] = *job
 	}
 	m.active = false
+	m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	m.maintainBackups(ctx, job.Component)
+}
+
+func (m *Manager) maintainBackups(ctx context.Context, component string) {
+	if _, err := m.retainBackups(ctx, component); err != nil {
+		log.Printf("Update backup maintenance for %s: %v", component, err)
+	}
 }
 func execute(ctx context.Context, name string, args ...string) ([]byte, error) {
 	command := exec.CommandContext(ctx, name, args...)
@@ -489,11 +498,12 @@ func (m *Manager) run(job Job, release Release) {
 	defer cancel()
 	job.Status = "running"
 	target := m.Config.Targets[job.Component]
+	m.maintainBackups(ctx, job.Component)
+	workspace := filepath.Join(m.Config.StateDir, job.ID)
 	err := func() error {
 		if err := m.save(&job, "downloading"); err != nil {
 			return err
 		}
-		workspace := filepath.Join(m.Config.StateDir, job.ID)
 		if job.Component == "agent" {
 			generation, _ := m.agentOnline(ctx, target, 0)
 			job.AgentGeneration = generation
@@ -532,6 +542,9 @@ func (m *Manager) run(job Job, release Release) {
 			}
 			job.OldBinary = filepath.Join(workspace, "previous-binary")
 			if err := copyBinary(target.Binary, job.OldBinary); err != nil {
+				return err
+			}
+			if err := checkBinaryInstallSpace(target.Binary, binary); err != nil {
 				return err
 			}
 		}
@@ -622,6 +635,9 @@ func (m *Manager) run(job Job, release Release) {
 	rollbackCtx, rollbackCancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer rollbackCancel()
 	if job.Stage != "downloading" && (job.OldContainer != "" || job.OldBinary != "") {
+		if err := discardRelease(workspace); err != nil {
+			log.Printf("Discard update download before rollback: %v", err)
+		}
 		m.save(&job, "rolling_back")
 		if err := m.rollback(rollbackCtx, &job); err != nil {
 			job.Status = "rollback_failed"
@@ -639,6 +655,7 @@ func (m *Manager) runSource(job Job) {
 	ctx, cancel := context.WithTimeout(m.ctx, 20*time.Minute)
 	defer cancel()
 	job.Status = "running"
+	m.maintainBackups(ctx, job.Component)
 	target := m.Config.Targets[job.Component]
 	source := target.SourceDir
 	workspace := filepath.Join(m.Config.StateDir, job.ID)
@@ -847,7 +864,7 @@ func (m *Manager) rollback(ctx context.Context, job *Job) error {
 		if _, err := m.command(ctx, "systemctl", "stop", target.Unit); err != nil {
 			return err
 		}
-		if job.OldBinary != "" {
+		if job.OldBinary != "" && !sameBinary(target.Binary, job.OldBinary) {
 			if err := installBinary(job.OldBinary, target.Binary); err != nil {
 				return err
 			}
@@ -932,64 +949,14 @@ func (m *Manager) writeCompose(ctx context.Context, target Target, component, ve
 }
 
 func (m *Manager) agentOnline(ctx context.Context, target Target, previous uint64) (uint64, bool) {
-	raw, err := os.ReadFile(agentConfig(target))
-	if err != nil {
-		return 0, false
-	}
-	var config struct {
-		Server      string `json:"server"`
-		Credential  string `json:"credential"`
-		AgentID     string `json:"agentId"`
-		NodeID      string `json:"nodeId"`
-		CAFile      string `json:"caFile"`
-		Development bool   `json:"development"`
-	}
-	if json.Unmarshal(raw, &config) != nil {
-		return 0, false
-	}
-	address, err := url.Parse(config.Server)
-	if err != nil || address.User != nil || address.Host == "" || address.Scheme != "https" && !(address.Scheme == "http" && config.Development && net.ParseIP(address.Hostname()) != nil && net.ParseIP(address.Hostname()).IsLoopback()) {
-		return 0, false
-	}
-	transport := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
-	}
-	defer transport.CloseIdleConnections()
-	if config.CAFile != "" {
-		raw, err := os.ReadFile(config.CAFile)
-		if err != nil {
-			return 0, false
-		}
-		roots, err := x509.SystemCertPool()
-		if err != nil {
-			roots = x509.NewCertPool()
-		}
-		if !roots.AppendCertsFromPEM(raw) {
-			return 0, false
-		}
-		transport.TLSClientConfig.RootCAs = roots
-	}
-	client := &http.Client{Timeout: 10 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	request, err := http.NewRequestWithContext(ctx, "GET", strings.TrimSuffix(config.Server, "/")+"/api/v1/agents/identity", nil)
-	if err != nil {
-		return 0, false
-	}
-	request.Header.Set("Authorization", "Bearer "+config.Credential)
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", "NodeDance")
-	response, err := client.Do(request)
-	if err != nil {
-		return 0, false
-	}
-	defer response.Body.Close()
 	var identity struct {
 		AgentID    string `json:"agentId"`
 		NodeID     string `json:"nodeId"`
 		Status     string `json:"status"`
 		Generation uint64 `json:"generation"`
 	}
-	ok := response.StatusCode == 200 && json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&identity) == nil && identity.AgentID == config.AgentID && identity.NodeID == config.NodeID && identity.Status == "online" && identity.Generation != previous
+	config, err := readAgentUpdateJSON(ctx, agentConfig(target), "/api/v1/agents/identity", &identity)
+	ok := err == nil && identity.AgentID == config.AgentID && identity.NodeID == config.NodeID && identity.Status == "online" && identity.Generation != previous
 	return identity.Generation, ok
 }
 

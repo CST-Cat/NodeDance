@@ -1,7 +1,9 @@
 package update
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -89,6 +91,48 @@ func atomicCopy(source, path string, mode fs.FileMode) error {
 		defer input.Close()
 		return copyReleaseFile(writer, input)
 	})
+}
+
+func checkBinaryInstallSpace(target, staged string) error {
+	info, err := os.Stat(staged)
+	if err != nil {
+		return err
+	}
+	var filesystem unix.Statfs_t
+	if err := unix.Statfs(filepath.Dir(target), &filesystem); err != nil {
+		return err
+	}
+	available := filesystem.Bavail * uint64(filesystem.Bsize)
+	if available < uint64(info.Size()) {
+		return fmt.Errorf("insufficient space for update binary at %s: need %d bytes, have %d", filepath.Dir(target), info.Size(), available)
+	}
+	return nil
+}
+
+func sameBinary(first, second string) bool {
+	left, err := os.Open(first)
+	if err != nil {
+		return false
+	}
+	defer left.Close()
+	right, err := os.Open(second)
+	if err != nil {
+		return false
+	}
+	defer right.Close()
+	l, err := left.Stat()
+	if err != nil || !l.Mode().IsRegular() {
+		return false
+	}
+	r, err := right.Stat()
+	if err != nil || !r.Mode().IsRegular() || l.Size() != r.Size() {
+		return false
+	}
+	if os.SameFile(l, r) {
+		return true
+	}
+	leftHash, rightHash := sha256.New(), sha256.New()
+	return copyReleaseFile(leftHash, left) == nil && copyReleaseFile(rightHash, right) == nil && string(leftHash.Sum(nil)) == string(rightHash.Sum(nil))
 }
 func copyReleaseFile(writer io.Writer, input *os.File) error {
 	_ = unix.Fadvise(int(input.Fd()), 0, 0, unix.FADV_RANDOM)

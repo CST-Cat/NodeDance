@@ -281,6 +281,20 @@ func runRPCWithFactory(config Config, rpc RPC, stdout io.Writer, resolver Resolv
 	if err != nil {
 		return json.NewEncoder(stdout).Encode(Response{Status: 500, Error: err.Error()})
 	}
+	if rpc.Action == "retain-backups" {
+		if rpc.Request != (Request{Component: rpc.Request.Component}) || rpc.IdempotencyKey != "" {
+			return json.NewEncoder(stdout).Encode(Response{Status: 400, Error: "backup retention requires only the managed component"})
+		}
+		manager, err := factory(config, resolver)
+		if err != nil {
+			return json.NewEncoder(stdout).Encode(Response{Status: 409, Error: err.Error()})
+		}
+		defer manager.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		manager.workers.Wait()
+		return json.NewEncoder(stdout).Encode(manager.Handle(ctx, rpc))
+	}
 	if rpc.Action != "apply" && rpc.Action != "rollback" && rpc.Action != "delete-backup" {
 		manager := &Manager{Config: config, Resolver: resolver, command: execute, Docker: NewDocker(), jobs: jobs}
 		interrupted := false

@@ -25,6 +25,7 @@ import { Progress } from "./arc/progress/progress";
 import { Button, Input, Select, Alert } from "./ManagementUI";
 import { SettingsGroup } from "./SettingsGroup";
 import { Separator } from "./ui/separator";
+import UpdateBackupSettings from "./UpdateBackupSettings";
 function stageLabel(stage: string) {
   const key = `updates.stage.${stage}`;
   return t(key) === key ? stage : t(key);
@@ -605,6 +606,7 @@ export default function UpdateCenter() {
                 </Button>
               </div>
             </section>
+            <UpdateBackupSettings />
             <section
               className="workspace-section settings-section settings-integrated update-changelog"
               aria-labelledby="update-changelog-heading"

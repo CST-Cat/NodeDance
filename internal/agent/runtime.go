@@ -113,6 +113,7 @@ func Run(ctx context.Context, configPath, version string, stderr io.Writer) erro
 	}
 	defer hostManager.Close()
 	go hostManager.RunUpdates()
+	go update.MaintainAgentBackups(ctx, configPath)
 	collector := hostmetrics.NewCollector()
 	collector.ConfigureHost(filepath.Dir(configPath), hostManager.Settings)
 	collectorCtx, cancelCollector := context.WithCancel(ctx)

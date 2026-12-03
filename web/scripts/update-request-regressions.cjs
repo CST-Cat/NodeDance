@@ -1,9 +1,10 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),crypto=require('node:crypto')
-const {startCore,signIn,sqlite,eventually}=require('./core-fixture.cjs'),protocolAgent=require('./protocol-agent.cjs')
+const {startCore,signIn,sqlite,eventually,runCore}=require('./core-fixture.cjs'),protocolAgent=require('./protocol-agent.cjs')
 module.exports=async function updateRequests(){
  const core=await startCore();let session,agent
  try{
-  session=await signIn(core.base,core.credentials())
+  const credentials=core.credentials()
+  session=await signIn(core.base,credentials)
   agent=await protocolAgent({session,displayName:'Update relay fixture'});await agent.open();await agent.report({cpuPercent:11})
   const nodeId=agent.nodeId,job='ab'.repeat(16),key=()=>({'Idempotency-Key':crypto.randomUUID()})
   const updateAudit=()=>sqlite(core.database,"SELECT action,outcome FROM audit_entries WHERE action LIKE 'update_%' ORDER BY id")
@@ -89,6 +90,27 @@ module.exports=async function updateRequests(){
   assert.equal((await answer(recovered.envelope,{status:200,data:checked})).status(),204)
   const recoveredResponse=await recovered.pending;assert.equal(recoveredResponse.status(),200,await recoveredResponse.text());assert.deepEqual(await recoveredResponse.json(),checked)
   assert.deepEqual(updateAudit(),[['update_apply','accepted']])
+  const readSettings=()=>session.call('updates.settings')
+  const configure=settings=>session.call('updates.configure',{data:settings})
+  assert.equal(session.operation('updates.configure').requiredRole,'administrator')
+  assert.equal(session.operation('updates.configure').bodySchema.properties.retainedVersions.default,5)
+  assert.deepEqual(await(await readSettings()).json(),{retainedVersions:5})
+  const agentSettings=core.base+'/api/v1/agents/update-backups'
+  assert.equal((await fetch(agentSettings)).status,401)
+  const agentRead=()=>fetch(agentSettings,{headers:{Authorization:'Bearer '+agent.credential}})
+  assert.deepEqual(await(await agentRead()).json(),{retainedVersions:5})
+  for(const invalid of [0,-1,2.5,4294967296,'5'])await refused('invalid backup count',await configure({retainedVersions:invalid}),400)
+  await refused('backup count required',await configure({}),400)
+  const saved=await configure({retainedVersions:3});assert.equal(saved.status(),200,await saved.text())
+  assert.deepEqual(await(await agentRead()).json(),{retainedVersions:3})
+  assert.equal(fs.statSync(core.directory+'/update-backups.json').mode&0o777,0o600)
+  assert.deepEqual(await(await readSettings()).json(),{retainedVersions:3})
+  const flags=['--server',core.base,'--dev','--state-dir',core.directory+'/cli-backup-settings']
+  const cli=(args,input)=>{const result=runCore([...args,...flags],{input});assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout)}
+  assert.equal(cli(['auth','login','--body','-'],JSON.stringify(credentials)).status,200)
+  assert.deepEqual(cli(['call','updates.settings']).data,{retainedVersions:3})
+  assert.deepEqual(cli(['call','updates.configure','--body','{"retainedVersions":5}']).data,{retainedVersions:5})
+  assert.deepEqual(await(await agentRead()).json(),{retainedVersions:5})
   console.log('update-request-regressions passed.')
  }finally{
   if(agent)await agent.close().catch(()=>{});if(session)await session.close().catch(()=>{})

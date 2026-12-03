@@ -24,6 +24,10 @@ func (m *Manager) DeleteBackup(ctx context.Context, r Request) (Job, error) {
 	if !ok || job.Component != r.Component {
 		return Job{}, errors.New("update job not found")
 	}
+	return m.deleteBackupLocked(ctx, job)
+}
+
+func (m *Manager) deleteBackupLocked(ctx context.Context, job Job) (Job, error) {
 	if job.Finished == nil || (job.Status != "succeeded" && job.Status != "rolled_back" && job.Status != "failed") {
 		return Job{}, errors.New("backup is still required for update recovery")
 	}
@@ -32,7 +36,7 @@ func (m *Manager) DeleteBackup(ctx context.Context, r Request) (Job, error) {
 			return Job{}, errors.New("backup is in use by a rollback")
 		}
 	}
-	target, ok := m.Config.Targets[r.Component]
+	target, ok := m.Config.Targets[job.Component]
 	if !ok {
 		return Job{}, errors.New("managed deployment is unavailable")
 	}
