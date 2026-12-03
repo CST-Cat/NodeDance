@@ -125,6 +125,7 @@ type Server struct {
 	fileContents               map[string]pendingFileContent
 	fileTransferMu             sync.Mutex
 	fileTransferRuns           map[string]*coreFileTransferRun
+	interruptedPeerTransfers   map[string]struct{}
 	fileRsyncRelays            map[string]*coreRsyncRelay
 	containerCreateMu          sync.Mutex
 	containerCreateSpecs       map[string]pendingContainerCreateSpec
@@ -341,6 +342,11 @@ func New(version string, options Options) (*Server, error) {
 	if err := s.tasks.RecoverLocalTasks(context.Background()); err != nil {
 		_ = store.Close()
 		return nil, fmt.Errorf("recover interrupted Core-local tasks: %w", err)
+	}
+	s.interruptedPeerTransfers, err = s.tasks.InFlightPeerTransferIDs(context.Background())
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("identify interrupted peer transfers: %w", err)
 	}
 	s.probes = coreprobes.New(store.DB, options.Now)
 	alertKey, err := loadOrCreateAlertEncryptionKey(store.Dir)

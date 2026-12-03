@@ -1,5 +1,5 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto')
-const {spawnSync}=require('node:child_process')
+const {execFileSync,spawnSync}=require('node:child_process')
 const {startCore,signIn,eventually}=require('./core-fixture.cjs'),rootAgent=require('./agent-fixture.cjs')
 const limit=1048576
 const archiveBuilder=`
@@ -70,15 +70,16 @@ module.exports=async function fileSafety(){
   const failed=async(label,data,code)=>{const task=await run(data);assert.equal(task.status,'failed',`${label}: ${JSON.stringify(task.result)}`);assert.equal(task.result.observedState,'unchanged',`${label}: state`);assert.equal(task.result.resourceRevision,code,`${label}: reason`);assert.deepEqual(outside(),untouched,`${label}: reached outside the file root`);return task}
   const refused=async(label,data,text)=>{const response=await submit(data),body=await response.text();assert.equal(response.status(),400,`${label}: ${response.status()} ${body}`);assert.ok(body.includes(text),`${label}: ${body}`);assert.deepEqual(outside(),untouched,`${label}: reached outside the file root`)}
 
-  const control=await run({action:'extract',path:'/archives/control.tar',newPath:'/out'});assert.equal(control.status,'succeeded',JSON.stringify(control.result));assert.equal(fs.readFileSync(path.join(files,'out','control.txt'),'utf8'),'control')
-  const zipControl=await run({action:'extract',path:'/archives/control.zip',newPath:'/out'});assert.equal(zipControl.status,'succeeded',JSON.stringify(zipControl.result));assert.equal(fs.readFileSync(path.join(files,'out','zip-control.txt'),'utf8'),'control')
+  const extracted=name=>execFileSync('sudo',['-n','cat','--',path.join(files,'out',name)],{encoding:'utf8'})
+  const control=await run({action:'extract',path:'/archives/control.tar',newPath:'/out'});assert.equal(control.status,'succeeded',JSON.stringify(control.result));assert.equal(extracted('control.txt'),'control')
+  const zipControl=await run({action:'extract',path:'/archives/control.zip',newPath:'/out'});assert.equal(zipControl.status,'succeeded',JSON.stringify(zipControl.result));assert.equal(extracted('zip-control.txt'),'control')
   const inside=snapshot(files)
   for(const [name,code] of Object.entries(hostileArchives)){
    await failed(`Extracting ${name}`,{action:'extract',path:'/archives/'+name,newPath:'/out'},code)
    assert.deepEqual(snapshot(files),inside,`Extracting ${name} left files or staging directories behind`)
   }
   assert.deepEqual(fs.readdirSync(path.join(files,'out')).sort(),['control.txt','zip-control.txt'],'Rejected archives must not publish any member')
-  await failed('Extracting over existing entries',{action:'extract',path:'/archives/control.tar',newPath:'/out'},'destination_exists');assert.equal(fs.readFileSync(path.join(files,'out','control.txt'),'utf8'),'control')
+  await failed('Extracting over existing entries',{action:'extract',path:'/archives/control.tar',newPath:'/out'},'destination_exists');assert.equal(extracted('control.txt'),'control')
   await failed('Extracting through a symlinked directory',{action:'extract',path:'/archives/control.tar',newPath:'/escape-dir'},'invalid_path')
   await failed('Extracting a symlinked archive',{action:'extract',path:'/inner-link',newPath:'/data'},'invalid_path')
   assert.deepEqual(snapshot(files),inside)

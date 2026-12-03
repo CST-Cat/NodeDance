@@ -69,28 +69,24 @@ nodedance call files.transfer-retry --params '{"nodeId":"TARGET_NODE_UUID","task
 
 TUI 的通用操作界面填写同样的参数和幂等键。Web 将失败目标任务保留在文件管理器的观察区；未知结果先观察，确认失败或取消后启用“重试传输”。批量返回 `transferred` 与可选 `failed`；成功项包含 `transport`、SHA-256 和目标 `taskId`，已创建任务的失败项也包含 `taskId`。单次传输请求复用原幂等键只观察／返回原任务，不自动创建新的写入。
 
-Cancellation reaches the target Agent over its existing task control connection before Core cancels its local transfer context. Core waits for the Agent’s confirmed cancellation so closing a data stream cannot turn an explicit cancellation into a transport failure. CLI, TUI and Web share this task workflow.
+Cancellation reaches the target Agent over its existing task control connection before Core cancels its local transfer context. Core waits for the Agent’s confirmed cancellation so closing a data stream cannot turn an explicit cancellation into a transport failure. After a restart, Core asks the reconnected Agent to cancel interrupted peer transfers that the Agent journal still reports as queued or running. The Agent reports the outcome before a retry becomes available. CLI, TUI and Web share this task workflow.
 
-取消指令先经现有任务控制连接交给目标 Agent，待 Agent 确认取消后 Core 才取消本地传输上下文，避免先拆数据流将取消误记成传输失败。CLI、TUI 与 Web 共用此任务取消流程。
+取消指令先经现有任务控制连接交给目标 Agent，待 Agent 确认取消后 Core 才取消本地传输上下文，避免先拆数据流将取消误记成传输失败。Core 重启后会要求重连的 Agent 取消其日志中仍在排队或运行的中断对传。Agent 确认结果后，任务才可重试。CLI、TUI 与 Web 共用此任务取消流程。
 
 ## Verification / 验证
 
-`internal/core/server/file_transfer_integration_test.go` starts a real isolated Core and two separate root Agent processes, with bundled rsync, an unavailable system-command PATH and disposable file/state directories. Its TLS proxy injects an unreachable direct offer, unavailable rsync data endpoints and a data-only disconnect without a product test switch. The cases cover forward TCP, reverse TCP, ICE and TCP-punch rsync direct transfer, WSS relay, chunk fallback, data reconnection, cancellation, retained-partial retry, consumed-credential rejection and absence of chunks on persistent control connections. TCP-punch tests use an isolated STUN/TCP fixture and verify that file bytes never traverse Core. Agent tests reject another task's credentials and a mismatched peer certificate. Discovery tests reject unbound/oversized STUN responses and verify cancellation cleanup. Receiver and staging tests cover altered wire arguments, SHA-256 failure, target-version conflicts, unsafe partial links and recovery without replay.
+The peer transfer regression runs an isolated Core and two root Agents on one Linux host with temporary file and state directories. It covers relay and direct mode, content integrity, directory layout, source or target Agent interruption, and cancellation with a retained partial. The throttled relay case verifies immediate and durable commands and viewer metrics while transfer bytes continue to advance. The Core restart case interrupts a file replacement, then checks the original file, reuse of the original task on a repeated key, and the SHA-256 of a successful retry.
 
 ```sh
 make build
-go test ./...
+NODEDANCE_AUDIT_AGENT_ONLY=transfer NODEDANCE_AUDIT_DIRECT_TRANSFER=1 node web/scripts/audit-agent.cjs
 node web/scripts/audit-files.cjs
 NODEDANCE_GUEST_ATTACKS=1 node web/scripts/audit-guest.cjs
 node web/scripts/file-notices.cjs --check
 python3 scripts/interface-coverage.py --check
 ```
 
-浏览器回归使用新构建的内嵌资源和隔离 Core／root Agent，覆盖限速输入、真实取消后的未知观察和重试、结果方式、CLI 契约调用及已有文件安全边界。Go 端到端案例使用同一主机上的两个独立 Agent 进程；这不代表跨物理主机、WAN、NAT 或生产网络已经实测。测试环境不满足 root 或 Landlock 要求时，相关实测案例明确跳过，不能将跳过记为验证通过；内置包损坏或缺失属于失败。
-
-`internal/peertransport/peer_test.go` uses Pion virtual networks with two separate port-restricted NAT routers and a STUN server. It verifies bidirectional reliable transfer without relay, and bounded failure for the tested symmetric-NAT and UDP-blocked topologies. Agent transport tests independently exercise Core-style offer/answer signaling, task authorization, duplicate-signal rejection and shared fixed TCP listeners. Virtual-network success is not evidence of live provider/CGNAT connectivity. Real rsync integration requires root and Landlock ABI >= 3; set `NODEDANCE_REQUIRE_RSYNC_TESTS=1` to fail rather than skip when unavailable, as native CI does.
-
-新增 NAT 测试使用两个独立的虚拟 NAT 路由器，不代表生产运营商网络已经实测。运行环境不提供所需 Landlock 时，真实 rsync 用例只能记录为跳过；原生 Linux CI 必须实际运行这些用例，不能降低文件隔离要求来通过测试。
+浏览器回归使用新构建的内嵌资源和隔离 Core／root Agent，覆盖限速输入、取消后的结果观察和重试、实际传输方式、CLI 契约调用及文件安全边界。双 Agent 回归在同一台 Linux 测试机上执行，运营商 NAT 和跨物理机连通性以各自实测为准。运行真实 rsync 用例需要 root、Landlock 和允许执行的临时文件系统。`NODEDANCE_AUDIT_DIRECT_TRANSFER=1` 启用本地 TCP 直连用例，Agent 临时状态使用系统临时目录。
 
 
 ## ICE failure diagnostics / ICE 失败诊断

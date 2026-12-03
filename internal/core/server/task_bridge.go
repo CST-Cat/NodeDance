@@ -165,6 +165,9 @@ func (s *Server) acceptAgentTaskSnapshotPage(ctx context.Context, connection *ag
 	}
 	connection.setTaskJournal(snapshot.journalID, true)
 	connection.taskSnapshot = nil
+	if err := s.cancelInterruptedPeerTransfers(ctx, connection, snapshot.reports); err != nil {
+		return err
+	}
 	s.signalAgentTasks(connection.nodeID)
 	return nil
 }
@@ -204,6 +207,11 @@ func (s *Server) acceptAgentTaskReport(ctx context.Context, connection *agentCon
 		delete(connection.taskReconcileOutstanding, report.TaskID)
 	}
 	if taskstate.IsTerminal(after.Status) {
+		if after.Intent.File != nil && after.Intent.File.Transfer != nil {
+			s.fileTransferMu.Lock()
+			delete(s.interruptedPeerTransfers, after.TaskID)
+			s.fileTransferMu.Unlock()
+		}
 		s.clearImageCredentials(report.TaskID)
 		s.clearComposeContent(report.TaskID)
 		s.clearFileContent(report.TaskID)

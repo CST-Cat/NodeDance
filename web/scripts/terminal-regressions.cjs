@@ -31,7 +31,7 @@ module.exports=async function terminals(){
  const connect=(actor,granted)=>{const terminal=attach(actor,granted);sockets.push(terminal);return terminal}
  try{
   const credentials=core.credentials();session=await open(credentials)
-  agent=await rootAgent({session,displayName:'Terminal fixture',files,env:{SHELL:'/bin/sh'}});await agent.start()
+  agent=await rootAgent({session,displayName:'Terminal fixture',files,stateParent:os.tmpdir(),env:{SHELL:'/bin/sh'}});await agent.start()
   const node={nodeId:agent.nodeId}
   const create=(actor=session,data={targetKind:'host',capabilities})=>actor.call('terminal.create',{parameters:node,data})
   const grant=async(actor=session)=>{const response=await create(actor);assert.equal(response.status(),201,await response.text());const body=await response.json();assert.match(body.streamId,/^[A-Za-z0-9_-]{32,64}$/);assert.ok(Date.parse(body.expiresAt)>Date.now());return body}

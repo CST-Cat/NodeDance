@@ -1,5 +1,6 @@
 const {setBrowserLanguage}=require('./browser-language.cjs')
 const {closeNavigation}=require('./sidebar-navigation.cjs')
+const {eventually}=require('./core-fixture.cjs')
 const assert = require('node:assert/strict'), path = require('node:path')
 module.exports = async function ({page, base, node, artifacts, catalog}) {
   const errors=[];const collectError=error=>errors.push(error.message);page.on('pageerror',collectError)
@@ -15,7 +16,7 @@ module.exports = async function ({page, base, node, artifacts, catalog}) {
     return {container:{id:(index+1).toString(16).padStart(64,'0'), name:`docker-fixture-${String(index+1).padStart(2,'0')}`, image:'example/very-long-image-name:fixture', imageId:'sha256:fixture', state:paused?'paused':running?'running':'exited', running, paused, restarting:false, hostNetwork:false, health:'none', healthcheckConfigured:false, stale:false, restartCount:0, ports:[{containerPort:8080,protocol:'tcp',exposed:true,configured:[],published:[{ip:'127.0.0.1',port:'18080'}]}], networks:[], mounts:[], observedAt:now(), startedAt:now(), ...(index===5?{compose:{project:'fixture',service:'web'}}:{})},generation:1,sequence:1,receivedAt:now()}
   })
   const submissions = [], tasks = new Map(), failures = new Set()
-  let slowPolling=false,slowPollRequests=0
+  let slowPolling=false,slowPollRequests=0,pendingPoll
   function state() { return {status:online?'online':'offline',generation:1,serverTime:now(),leaseValidUntil:new Date(Date.now()+3600000).toISOString()} }
   function inventory() {
     const s=state()
@@ -32,7 +33,7 @@ module.exports = async function ({page, base, node, artifacts, catalog}) {
     if(pathname===settingsPath) return route.fulfill({json:{viewMode:'monitor',groupBy:'node',sortBy:'custom',nodeGroupBy:'status',nodeSortBy:'custom',customFields:['state','image','ports','health','uptime']}})
     if(pathname===preferencesPath && request.method()==='GET') return route.fulfill({json:{preferences:[]}})
     if(pathname===tasksPath) {
-      if(slowPolling&&tasks.size){slowPollRequests++;await new Promise(resolve=>setTimeout(resolve,2800));for(const task of tasks.values())task.status='succeeded'}
+      if(pendingPoll){slowPollRequests++;await pendingPoll}
       return route.fulfill({json:{tasks:[...tasks.values()],nextCursor:''}})
     }
     if(actions.has(pathname) && request.method()==='POST') {
@@ -77,9 +78,19 @@ module.exports = async function ({page, base, node, artifacts, catalog}) {
   assert.ok(await action('rename').isDisabled(),'Rename requires exactly one container')
   assert.ok(await action('delete').isDisabled(),'Running containers cannot be deleted')
   slowPolling=true;await action('restart').click()
-  await page.waitForFunction(()=>document.querySelectorAll('.container-task-status').length>=2)
+  await page.waitForFunction(()=>document.querySelectorAll('.container-task-status[data-status=running]').length===2)
+  let releasePoll
+  pendingPoll=new Promise(resolve=>{releasePoll=resolve})
+  try{
+    await eventually(()=>slowPollRequests>0,'Docker task poll did not start',100,50)
+    await page.waitForTimeout(2600)
+    assert.equal(slowPollRequests,1,'Pending task polls share the same request')
+  }finally{
+    pendingPoll=undefined;slowPolling=false
+    for(const task of tasks.values())task.status='succeeded'
+    releasePoll()
+  }
   await page.waitForFunction(()=>document.querySelectorAll('.container-task-status[data-status=succeeded]').length>=2)
-  slowPolling=false;assert.equal(slowPollRequests,1,'Slow task polling is shared instead of continually superseded')
   assert.deepEqual(submissions.map(item=>item.target).sort(),[records[0].container.id,records[1].container.id].sort(),'Batch dispatch targets exactly the selected containers')
   assert.ok(submissions.every(item=>item.body.action==='restart'))
   assert.notEqual(submissions[0].key,submissions[1].key,'Each target has its own task identity')

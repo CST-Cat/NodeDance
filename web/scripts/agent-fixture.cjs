@@ -6,10 +6,10 @@ function descendants(pid){
  while(pending.length){const current=pending.pop(),listed=spawnSync('pgrep',['-P',String(current)],{encoding:'utf8'}).stdout.split('\n').filter(Boolean).map(Number);for(const child of listed){found.push(child);pending.push(child)}}
  return found
 }
-module.exports=async function rootAgent({session,displayName,files,env={}}){
+module.exports=async function rootAgent({session,displayName,files,env={},stateParent='/run'}){
  const base=session.base,owned=!files,fileRoot=files??fs.mkdtempSync(path.join(os.tmpdir(),'nodedance-e2e-files-'))
  const enrollment=await session.call('agents.enrollment',{data:{displayName,coreUrl:base}});assert.equal(enrollment.status(),201,await enrollment.text())
- const issued=await enrollment.json(),state=execFileSync('sudo',['mktemp','-d','/run/nodedance-e2e-agent-XXXXXX'],{encoding:'utf8'}).trim(),config=path.join(state,'agent.json')
+ const issued=await enrollment.json(),state=execFileSync('sudo',['mktemp','-d',path.join(stateParent,'nodedance-e2e-agent-XXXXXX')],{encoding:'utf8'}).trim(),config=path.join(state,'agent.json')
  execFileSync('sudo',[agentBinary,'enroll','--server',base,'--dev','--config',config,'--token-stdin'],{input:issued.token+'\n',stdio:['pipe','pipe','pipe']})
  const agent={nodeId:issued.nodeId,displayName,state,config,files:fileRoot,logs:'',process:null}
  agent.reachable=async()=>(await session.call('files.list',{parameters:{nodeId:agent.nodeId},query:{path:'/'}})).ok()

@@ -50,7 +50,11 @@ module.exports=async function secretStorage(){
   await session.close();await core.stop()
   core=await startCore({directory:core.directory});session=await signIn(core.base,credentials)
   sealed();await delivered();await exported()
-  const dump=execFileSync('sqlite3',[core.database,'.dump'],{encoding:'latin1',maxBuffer:256*1024*1024})
+  const dump=execFileSync('python3',['-c',`import sqlite3, sys
+from pathlib import Path
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as database:
+    for statement in database.iterdump():
+        print(statement)`,core.database],{encoding:'utf8',maxBuffer:256*1024*1024})
   for(const value of [...Object.values(secrets),keyLines[0]])assert.ok(!dump.includes(value),'SQL dump must not expose stored secrets')
   console.log('secret-storage-regressions passed.')
  }finally{

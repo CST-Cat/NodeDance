@@ -657,6 +657,25 @@ func (s *Store) RecoverLocalTasks(ctx context.Context) error {
 	return nil
 }
 
+func (s *Store) InFlightPeerTransferIDs(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT task_id FROM core_tasks
+		WHERE action=? AND delivery_state='sent' AND status IN ('queued','running')
+		AND json_type(intent_json,'$.file.transfer')='object'`, protocol.TaskFileUpload)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = struct{}{}
+	}
+	return ids, rows.Err()
+}
+
 func (s *Store) ClaimNextWithRegistryAuth(ctx context.Context, connection AgentConnection, actorID sql.NullInt64, remoteAddr string, credentialsAvailable func(Task) bool) (Task, bool, error) {
 	if !validConnection(connection) {
 		return Task{}, false, ErrInvalidRequest

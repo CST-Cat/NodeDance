@@ -341,13 +341,9 @@ func (s *Server) signalFileTransferCancellation(task coretasks.Task) error {
 		if connection.nodeID != task.NodeID || !connection.capabilityEnabled(protocol.CapabilityTaskBridge) || connection.ctx.Err() != nil {
 			continue
 		}
-		connection.taskMu.RLock()
-		journalID := connection.taskJournalID
-		connection.taskMu.RUnlock()
-		request := protocol.TaskCancelRequest{TaskID: task.TaskID, JournalID: journalID}
-		command := protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeTaskCancelRequest, Generation: connection.generation, RequestID: task.TaskID, Payload: marshalAgentPayload(request)}
-		if protocol.ValidateTaskCancelRequest(command, request, connection.nodeID, journalID, connection.generation) != nil {
-			return errors.New("file task cancellation binding is unavailable")
+		command, err := fileTransferCancelEnvelope(connection, task.TaskID)
+		if err != nil {
+			return err
 		}
 		select {
 		case connection.commands <- command:
@@ -360,6 +356,46 @@ func (s *Server) signalFileTransferCancellation(task coretasks.Task) error {
 		}
 	}
 	return errors.New("file Agent is offline")
+}
+
+func fileTransferCancelEnvelope(connection *agentConnection, taskID string) (protocol.Envelope, error) {
+	connection.taskMu.RLock()
+	journalID := connection.taskJournalID
+	connection.taskMu.RUnlock()
+	request := protocol.TaskCancelRequest{TaskID: taskID, JournalID: journalID}
+	command := protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeTaskCancelRequest, Generation: connection.generation, RequestID: taskID, Payload: marshalAgentPayload(request)}
+	if protocol.ValidateTaskCancelRequest(command, request, connection.nodeID, journalID, connection.generation) != nil {
+		return protocol.Envelope{}, errors.New("file task cancellation binding is unavailable")
+	}
+	return command, nil
+}
+
+func (s *Server) cancelInterruptedPeerTransfers(ctx context.Context, connection *agentConnection, reports []coretasks.AgentTask) error {
+	var active []string
+	s.fileTransferMu.Lock()
+	if len(s.interruptedPeerTransfers) > 0 {
+		for _, report := range reports {
+			if _, interrupted := s.interruptedPeerTransfers[report.TaskID]; !interrupted {
+				continue
+			}
+			if taskstate.IsTerminal(report.Status) {
+				delete(s.interruptedPeerTransfers, report.TaskID)
+			} else if report.Status == taskstate.Queued || report.Status == taskstate.Running {
+				active = append(active, report.TaskID)
+			}
+		}
+	}
+	s.fileTransferMu.Unlock()
+	for _, taskID := range active {
+		command, err := fileTransferCancelEnvelope(connection, taskID)
+		if err != nil {
+			return err
+		}
+		if err := s.writeAgentEnvelope(ctx, connection.conn, command); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func iceFailureDetails(cause error, phase, sourceSDP, targetSDP string) error {

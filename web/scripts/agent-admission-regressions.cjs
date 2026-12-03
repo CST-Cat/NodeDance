@@ -59,8 +59,8 @@ function nextHostRequest({ socket }) {
 async function checkCommandResultAdmission(session, sockets) {
   const jobId = 'fixture-admission-result'
   const read = channel => session.call('commands.get', { parameters: { nodeId: channel.agent.nodeId, jobId } })
-  const reply = (channel, request) => channel.socket.send(JSON.stringify({ version: 1, type: 'host_response',
-    generation: channel.generation, requestId: request.requestId, payload: { status: 200, job: { id: jobId, status: 'succeeded', exitCode: 0, output: 'ready\n' } } }))
+  const reply = (channel, request, job = { id: jobId, status: 'succeeded', exitCode: 0, output: 'ready\n' }) => channel.socket.send(JSON.stringify({ version: 1, type: 'host_response',
+    generation: channel.generation, requestId: request.requestId, payload: { status: 200, job } }))
   const held = sockets.slice(0, 240)
   const incoming = Promise.all(held.map(nextHostRequest))
   const responses = Promise.all(held.map(read))
@@ -70,6 +70,25 @@ async function checkCommandResultAdmission(session, sockets) {
   const expired = await read(sockets[240])
   assert.equal(expired.status(), 503)
   assert.equal(expired.headers()['retry-after'], '1')
+
+  const cancelChannel = sockets[242], parameters = { nodeId: cancelChannel.agent.nodeId, jobId }
+  const cancelForwarded = nextHostRequest(cancelChannel)
+  const cancelPending = session.call('commands.cancel', { parameters })
+  cancelPending.catch(() => {})
+  const [whileSaturated, anonymous, cancellation] = await Promise.all([
+    session.call('nodes.list'), fetch(session.url('commands.cancel', parameters), { method: 'DELETE' }), cancelForwarded,
+  ])
+  assert.equal(whileSaturated.status(), 200, await whileSaturated.text())
+  const online = (await whileSaturated.json()).nodes.find(node => node.nodeId === parameters.nodeId)
+  assert.equal(online?.status, 'online')
+  assert.equal(anonymous.status, 401, await anonymous.text())
+  assert.equal(cancellation.payload.action, 'commands.cancel')
+  assert.equal(cancellation.payload.jobId, jobId)
+  reply(cancelChannel, cancellation, { id: jobId, status: 'cancelled' })
+  const canceled = await cancelPending
+  assert.equal(canceled.status(), 200, await canceled.text())
+  assert.equal((await canceled.json()).job.status, 'cancelled')
+
   const waiting = sockets[241], forwarded = nextHostRequest(waiting), admitted = read(waiting)
   forwarded.catch(() => {})
   admitted.catch(() => {})
@@ -81,6 +100,8 @@ async function checkCommandResultAdmission(session, sockets) {
   assert.equal((await result.json()).job.output, 'ready\n')
   for (let index = 1; index < held.length; index++) reply(held[index], frames[index])
   assert.ok((await responses).every(response => response.status() === 200))
+  return { heldResultReads: held.length, resultTimeoutHttp: expired.status(), waitingResultHttp: result.status(),
+    nodeInventoryHttp: whileSaturated.status(), anonymousCancellationHttp: anonymous.status, reservedCancellationHttp: canceled.status() }
 }
 
 module.exports = async function agentAdmission() {
@@ -131,8 +152,10 @@ module.exports = async function agentAdmission() {
       assert.equal(ack?.type, 'heartbeat_ack')
       assert.equal(ack.sequence, 1)
     })
-    await checkCommandResultAdmission(session, sockets)
-    console.log('agent-admission-regressions passed (Agent channels, management requests and queued command observations).')
+    const result = await checkCommandResultAdmission(session, sockets)
+    const evidence = process.env.NODEDANCE_AGENT_ADMISSION_EVIDENCE
+    if (evidence) fs.writeFileSync(evidence, JSON.stringify(result, null, 2) + '\n')
+    console.log('agent-admission-regressions passed (Agent channels, command observations and cancellation at capacity).')
   } finally {
     clearInterval(heartbeat)
     for (const { socket } of sockets) socket.close()
