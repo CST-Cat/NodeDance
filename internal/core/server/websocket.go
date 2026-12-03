@@ -9,13 +9,12 @@ import (
 	"github.com/coder/websocket"
 )
 
-func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, operation control.RequestContract, known bool) {
 	current, ok := s.authenticateRequest(w, r, false)
 	if !ok {
 		http.Error(w, "authentication required", http.StatusUnauthorized)
 		return
 	}
-	operation, known := control.MatchRoute(r.Method, r.URL.Path)
 	if current.Role != "administrator" && (!known || operation.RequiredRole == "administrator") {
 		http.Error(w, "permission denied", http.StatusForbidden)
 		return

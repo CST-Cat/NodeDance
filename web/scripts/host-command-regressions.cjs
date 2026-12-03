@@ -1,6 +1,6 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),crypto=require('node:crypto')
 const {spawnSync,execFileSync}=require('node:child_process'),{request}=require('playwright')
-const {startCore,signIn,eventually,sleep,sqlite}=require('./core-fixture.cjs'),rootAgent=require('./agent-fixture.cjs')
+const {startCore,signIn,eventually,sleep,sqlite,holdSQLiteWriter}=require('./core-fixture.cjs'),rootAgent=require('./agent-fixture.cjs')
 const outputLimit=128*1024,readable=96*1024
 module.exports=async function hostCommands(){
  const files=fs.mkdtempSync(path.join(os.tmpdir(),'nodedance-host-command-')),marker=name=>path.join(files,name)
@@ -9,7 +9,8 @@ module.exports=async function hostCommands(){
  const core=await startCore(),anonymous=await request.newContext(),opened=[];let session,agent
  const open=async credentials=>{const value=await signIn(core.base,credentials);opened.push(value);return value}
  try{
-  session=await open(core.credentials())
+  const administrator=core.credentials()
+  session=await open(administrator)
   agent=await rootAgent({session,displayName:'Host command fixture',files});await agent.start()
   const node={nodeId:agent.nodeId}
   const submit=(script,{key=crypto.randomUUID(),timeoutSeconds=30,confirm=true,actor=session}={})=>actor.call('commands.submit',{parameters:node,headers:key===null?{}:{'Idempotency-Key':key},data:{script,timeoutSeconds,confirm}})
@@ -31,10 +32,33 @@ module.exports=async function hostCommands(){
   assert.equal(submitAudits(),auditedBefore+6,'Every accepted submission has a committed audit row')
   assert.equal((await settled(racing[0].id)).status,'succeeded');assert.deepEqual(lines('burst'),['run'],'Concurrent submissions of one key run once')
   sqlite(core.database,"CREATE TRIGGER refuse_command_audit BEFORE INSERT ON audit_entries WHEN NEW.action='commands.submit' BEGIN SELECT RAISE(ABORT,'audit unavailable'); END")
-  await refused('Failed audit commit',await submit(`echo run >> ${marker('no-audit')}`),500,'cannot record host request')
+  for(const result of await Promise.all(Array.from({length:6},()=>submit(`echo run >> ${marker('no-audit')}`)))) {
+   await refused('Failed audit commit',result,500,'cannot record host request')
+  }
   sqlite(core.database,'DROP TRIGGER refuse_command_audit')
   assert.equal(submitAudits(),auditedBefore+6)
   assert.deepEqual(lines('no-audit'),[],'An audit failure must prevent dispatch')
+
+  const pressureActor=await open(administrator),pressureKey=crypto.randomUUID()
+  const unlock=await holdSQLiteWriter(core.database)
+  const pressure=Array.from({length:272},()=>submit(`echo run >> ${marker('pressure')}`,{actor:pressureActor,key:pressureKey}))
+  try{
+   const rejected=await Promise.race(pressure)
+   await refused('Saturated command submissions',rejected,503,'Core command submission capacity reached')
+   assert.equal(rejected.headers()['retry-after'],'1')
+   const [observation,metrics]=await Promise.all([
+    pressureActor.call('commands.get',{parameters:{...node,jobId:finished.id}}),
+    pressureActor.call('nodes.metrics',{parameters:node}),
+   ])
+   assert.equal(observation.status(),200,await observation.text())
+   assert.deepEqual((await observation.json()).job,finished,'Completed results stay readable while submissions are blocked')
+   assert.equal(metrics.status(),200,await metrics.text())
+  }finally{await unlock();await Promise.allSettled(pressure)}
+  const acceptedPressure=(await Promise.all(pressure)).filter(response=>response.status()===202)
+  assert.ok(acceptedPressure.length>0)
+  assert.equal((await settled((await acceptedPressure[0].json()).job.id)).status,'succeeded')
+  assert.deepEqual(lines('pressure'),['run'])
+
   await refused('Reusing a key for another script',await submit(`echo other >> ${marker('conflict')}`,{key}),400,'idempotency key was used for a different command')
   await refused('Reusing a key with another timeout',await submit(script,{key,timeoutSeconds:31}),400,'idempotency key was used for a different command')
   assert.deepEqual(lines('once'),['run']);assert.deepEqual(lines('conflict'),[],'A conflicting replay must not run')

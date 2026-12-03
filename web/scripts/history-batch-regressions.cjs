@@ -9,10 +9,15 @@ async function historyWriteLock(core, session, agent, values) {
   const request = await agent.receiveType('host_request')
   assert.equal(request.payload.action, 'commands.get')
   assert.equal(request.payload.jobId, jobId)
+  const sessionID = (await (await session.call('sessions.list')).json()).sessions.find(item => item.current).id
+  sqlite(core.database, 'UPDATE browser_sessions SET last_seen_at=? WHERE id=?', [String(BigInt(Date.now())*1000000n), sessionID])
   const unlock = await holdSQLiteWriter(core.database)
   const deadline = 800
   let resultWhileLocked, responseStarted, lockReleased
   try {
+    const queryNow = Date.now()
+    const history = session.call('nodes.history', { parameters: { nodeId: agent.nodeId }, query: { resolution: 'minute',
+      from: new Date(queryNow - 180000).toISOString(), to: new Date(queryNow + 59000).toISOString() } })
     agent.sequence++
     const metric = await agent.metrics({ cpuPercent: 73 })
     assert.equal(metric.status(), 204, await metric.text())
@@ -21,7 +26,7 @@ async function historyWriteLock(core, session, agent, values) {
     const posted = await agent.post({ type: 'host_response', sequence: 0, requestId: request.requestId, payload: { status: 200,
       job: { id: jobId, status: 'succeeded', startedAt: stamp, finishedAt: stamp, exitCode: 0, output: 'history-lock\n', truncated: false } } })
     assert.equal(posted.status(), 204, await posted.text())
-    resultWhileLocked = await Promise.race([response.then(reply => ({ reply, ms: performance.now() - responseStarted })),
+    resultWhileLocked = await Promise.race([Promise.all([response, history]).then(([reply, historyReply]) => ({ reply, historyReply, ms: performance.now() - responseStarted })),
       sleep(Math.max(0, deadline - (performance.now() - responseStarted))).then(() => null)])
   } finally {
     lockReleased = performance.now()
@@ -29,7 +34,11 @@ async function historyWriteLock(core, session, agent, values) {
   }
   const result = await response
   const body = await result.json()
-  if (resultWhileLocked) assert.ok(resultWhileLocked.ms <= deadline)
+  assert.ok(resultWhileLocked, 'Command results and committed history are available while SQLite writers wait')
+  assert.ok(resultWhileLocked.ms <= deadline)
+  assert.equal(resultWhileLocked.historyReply.status(), 200, await resultWhileLocked.historyReply.text())
+  const series = (await resultWhileLocked.historyReply.json()).series.find(item => item.key === 'cpu.usage_percent')
+  assert.deepEqual(series.points.map(({ value, samples }) => [value, samples]), [[50, 1]])
   assert.equal(result.status(), 200)
   assert.equal(body.job.status, 'succeeded')
   assert.equal(body.job.output, 'history-lock\n')
@@ -38,7 +47,6 @@ async function historyWriteLock(core, session, agent, values) {
   const observed = { deadline_ms: deadline, returned_while_locked: !!resultWhileLocked, response_ms: resultWhileLocked?.ms ?? null,
     observed_before_unlock_ms: lockReleased - responseStarted, history_sample_persisted_once: true }
   if (process.env.NODEDANCE_HISTORY_LOCK_EVIDENCE) fs.writeFileSync(process.env.NODEDANCE_HISTORY_LOCK_EVIDENCE, JSON.stringify(observed, null, 2) + '\n')
-  assert.ok(resultWhileLocked, 'An already dispatched command response was blocked by history persistence')
   return observed
 }
 

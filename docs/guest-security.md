@@ -159,7 +159,7 @@ Guest resource availability is filtered by one shared query for nodes and probes
 
 The dynamically discovered private-operation denial checks also cover monitoring retention reads and writes. The new history details/export presentation uses the existing authenticated `nodes.history` response; it adds no public download route and does not expand the guest projection.
 
-Metrics admission validates the report before Core annotations and cache publication; invalid reports do not consume an accepted sequence or replace public source data. Route matching uses the same discovered contract with precompiled path patterns and unchanged precedence. Anonymous denial, forged identities and withdrawal regressions continue to exercise those boundaries against a real isolated Core.
+Metrics admission validates reports before Core annotations and publication. Only accepted reports advance the sequence and supply public data. Core compiles the published operations into a route tree and resolves overlapping paths in catalog order. The anonymous denial, forged-identity and withdrawal regressions exercise those boundaries against an isolated Core.
 
 Notification provider options (`channels.options`) remain administrator-only and are included in the discovered private-operation matrix. Isolated browser fixtures create a disabled channel, verify encrypted Bearer/custom-header values never return in channel responses, and verify channel names, endpoints and credentials never enter public projections, including requests with administrator cookies. 通知渠道与平台配置不会进入游客展示。
 

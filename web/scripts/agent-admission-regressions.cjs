@@ -39,6 +39,50 @@ async function inBatches(count, action) {
   }
 }
 
+function nextHostRequest({ socket }) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.removeEventListener('message', incoming)
+      reject(new Error('Agent command observation did not arrive'))
+    }, 5000)
+    function incoming(event) {
+      const message = JSON.parse(event.data)
+      if (message.type !== 'host_request') return
+      clearTimeout(timer)
+      socket.removeEventListener('message', incoming)
+      resolve(message)
+    }
+    socket.addEventListener('message', incoming)
+  })
+}
+
+async function checkCommandResultAdmission(session, sockets) {
+  const jobId = 'fixture-admission-result'
+  const read = channel => session.call('commands.get', { parameters: { nodeId: channel.agent.nodeId, jobId } })
+  const reply = (channel, request) => channel.socket.send(JSON.stringify({ version: 1, type: 'host_response',
+    generation: channel.generation, requestId: request.requestId, payload: { status: 200, job: { id: jobId, status: 'succeeded', exitCode: 0, output: 'ready\n' } } }))
+  const held = sockets.slice(0, 240)
+  const incoming = Promise.all(held.map(nextHostRequest))
+  const responses = Promise.all(held.map(read))
+  responses.catch(() => {})
+  const frames = await incoming
+  assert.ok(frames.every(frame => frame.payload.action === 'commands.get'))
+  const expired = await read(sockets[240])
+  assert.equal(expired.status(), 503)
+  assert.equal(expired.headers()['retry-after'], '1')
+  const waiting = sockets[241], forwarded = nextHostRequest(waiting), admitted = read(waiting)
+  forwarded.catch(() => {})
+  admitted.catch(() => {})
+  await sleep(20)
+  reply(held[0], frames[0])
+  reply(waiting, await forwarded)
+  const result = await admitted
+  assert.equal(result.status(), 200, await result.text())
+  assert.equal((await result.json()).job.output, 'ready\n')
+  for (let index = 1; index < held.length; index++) reply(held[index], frames[index])
+  assert.ok((await responses).every(response => response.status() === 200))
+}
+
 module.exports = async function agentAdmission() {
   const core = await startCore()
   const agents = [], sockets = [], polls = []
@@ -55,7 +99,8 @@ module.exports = async function agentAdmission() {
   try {
     session = await signIn(core.base, core.credentials())
     await inBatches(258, async index => {
-      const agent = await protocolAgent({ session, displayName: `Admission WebSocket ${index}` })
+      const agent = await protocolAgent({ session, displayName: `Admission WebSocket ${index}`,
+        capabilities: ['agent.heartbeat.v1', 'agent.os-permissions.v1', 'agent.metrics.v2', 'agent.host.v1'] })
       agents.push(agent)
       const socket = new WebSocket(core.base.replace(/^http/, 'ws') + '/ws/v1/agent', {
         headers: { Authorization: 'Bearer ' + agent.credential }
@@ -86,7 +131,8 @@ module.exports = async function agentAdmission() {
       assert.equal(ack?.type, 'heartbeat_ack')
       assert.equal(ack.sequence, 1)
     })
-    console.log('agent-admission-regressions passed (258 WebSocket sessions, 72 concurrent HTTP long polls and management API).')
+    await checkCommandResultAdmission(session, sockets)
+    console.log('agent-admission-regressions passed (Agent channels, management requests and queued command observations).')
   } finally {
     clearInterval(heartbeat)
     for (const { socket } of sockets) socket.close()

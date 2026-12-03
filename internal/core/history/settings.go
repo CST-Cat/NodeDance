@@ -19,7 +19,7 @@ var ErrInvalidSettings = errors.New("monitoring retention must be 1, 7, 30, 90, 
 
 func (s Store) Settings(ctx context.Context) (SettingsView, error) {
 	result := SettingsView{Choices: []int{1, 7, 30, 90, 180, 365}}
-	err := s.DB.QueryRowContext(ctx, `SELECT retention_days FROM metric_history_settings WHERE id=1`).Scan(&result.RetentionDays)
+	err := s.Reader.QueryRowContext(ctx, `SELECT retention_days FROM metric_history_settings WHERE id=1`).Scan(&result.RetentionDays)
 	return result, err
 }
 

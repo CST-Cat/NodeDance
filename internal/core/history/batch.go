@@ -95,7 +95,7 @@ func (w *BatchWriter) Run(ctx context.Context) {
 			sort.SliceStable(window, func(i, j int) bool { return window[i].node < window[j].node })
 		}
 		for batch := range slices.Chunk(window, maxHistoryTransaction) {
-			err := w.store.appendSnapshots(writeCtx, batch)
+			err := w.appendSnapshots(writeCtx, batch)
 			now := time.Now()
 			if err != nil && writeCtx.Err() == nil && now.After(nextErrorLog) {
 				log.Printf("NodeDance metric history write failed: %v", err)
@@ -108,7 +108,7 @@ func (w *BatchWriter) Run(ctx context.Context) {
 			var sqliteErr *sqlite.Error
 			if len(batch) > 1 && errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_CONSTRAINT {
 				for index := range batch {
-					_ = w.store.appendSnapshots(writeCtx, batch[index:index+1])
+					_ = w.appendSnapshots(writeCtx, batch[index:index+1])
 				}
 			}
 			size := 0

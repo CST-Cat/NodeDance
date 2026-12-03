@@ -1,17 +1,20 @@
 package control
 
 import (
-	"github.com/CST-Cat/NodeDance/internal/core/geolocation"
-	"github.com/CST-Cat/NodeDance/internal/taskstate"
-	"github.com/CST-Cat/NodeDance/internal/update"
+	"encoding/json"
+	"net/http"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/CST-Cat/NodeDance/internal/core/alerts"
 	"github.com/CST-Cat/NodeDance/internal/core/dashboard"
+	"github.com/CST-Cat/NodeDance/internal/core/geolocation"
 	"github.com/CST-Cat/NodeDance/internal/core/guest"
 	"github.com/CST-Cat/NodeDance/internal/core/probes"
 	"github.com/CST-Cat/NodeDance/internal/protocol"
+	"github.com/CST-Cat/NodeDance/internal/taskstate"
+	"github.com/CST-Cat/NodeDance/internal/update"
 )
 
 func describeTransport(o *Operation) {
@@ -205,20 +208,43 @@ func describeTransport(o *Operation) {
 }
 
 type compiledRoute struct {
-	operation Operation
-	parts     []string
+	literal   map[string]*compiledRoute
+	parameter *compiledRoute
+	request   *RequestContract
 }
 
-var routeIndex = sync.OnceValue(func() map[string]map[int][]compiledRoute {
-	index := make(map[string]map[int][]compiledRoute)
-	for _, operation := range operationCatalog() {
-		byLength := index[operation.Method]
-		if byLength == nil {
-			byLength = make(map[int][]compiledRoute)
-			index[operation.Method] = byLength
+var routeIndex = sync.OnceValue(func() map[string]*compiledRoute {
+	index := make(map[string]*compiledRoute)
+	for position, operation := range operationCatalog() {
+		route := index[operation.Method]
+		if route == nil {
+			route = &compiledRoute{}
+			index[operation.Method] = route
 		}
-		parts := strings.Split(operation.Path, "/")
-		byLength[len(parts)] = append(byLength[len(parts)], compiledRoute{operation: operation, parts: parts})
+		for part := range strings.SplitSeq(strings.TrimPrefix(operation.Path, "/"), "/") {
+			if strings.HasPrefix(part, "{") {
+				if route.parameter == nil {
+					route.parameter = &compiledRoute{}
+				}
+				route = route.parameter
+				continue
+			}
+			if route.literal == nil {
+				route.literal = make(map[string]*compiledRoute)
+			}
+			child := route.literal[part]
+			if child == nil {
+				child = &compiledRoute{}
+				route.literal[part] = child
+			}
+			route = child
+		}
+		if route.request == nil {
+			route.request = &RequestContract{
+				Name: operation.Name, RequiredRole: operation.RequiredRole, Transport: operation.Transport,
+				MaxBodyBytes: operation.MaxBodyBytes, bodySchema: operation.BodySchema, headers: operation.Headers, position: position,
+			}
+		}
 	}
 	return index
 })
@@ -227,36 +253,61 @@ type RequestContract struct {
 	Name         string
 	RequiredRole string
 	Transport    string
-	BodySchema   any
-	Headers      map[string]any
 	MaxBodyBytes int64
+	bodySchema   any
+	headers      map[string]any
+	position     int
 }
 
 func MatchRoute(method, path string) (RequestContract, bool) {
-	parts := strings.Split(path, "/")
-	for _, route := range routeIndex()[method][len(parts)] {
-		match := true
-		for i, part := range route.parts {
-			if strings.HasPrefix(part, "{") {
-				if parts[i] == "" {
-					match = false
-					break
-				}
-			} else if part != parts[i] {
-				match = false
-				break
-			}
-		}
-		if match {
-			operation := route.operation
-			request := RequestContract{Name: operation.Name, RequiredRole: operation.RequiredRole, Transport: operation.Transport, BodySchema: cloneSchema(operation.BodySchema), MaxBodyBytes: operation.MaxBodyBytes}
-			if operation.Headers != nil {
-				request.Headers = cloneSchema(operation.Headers).(map[string]any)
-			}
-			return request, true
+	path, valid := strings.CutPrefix(path, "/")
+	if valid {
+		if request := routeIndex()[method].lookup(path, true); request != nil {
+			return *request, true
 		}
 	}
 	return RequestContract{}, false
+}
+
+func (r *compiledRoute) lookup(path string, more bool) *RequestContract {
+	if r == nil {
+		return nil
+	}
+	if !more {
+		return r.request
+	}
+	part, remaining, more := strings.Cut(path, "/")
+	exact := r.literal[part].lookup(remaining, more)
+	if part != "" && r.parameter != nil {
+		if parameter := r.parameter.lookup(remaining, more); parameter != nil && (exact == nil || parameter.position < exact.position) {
+			return parameter
+		}
+	}
+	return exact
+}
+
+func (r RequestContract) ValidateBody(raw []byte) error {
+	return ValidateJSON(r.bodySchema, raw)
+}
+
+func (r RequestContract) ValidateHeaders(headers http.Header) (string, error) {
+	for name, description := range r.headers {
+		value := headers.Get(name)
+		if value == "" {
+			continue
+		}
+		var err error
+		if utf8.ValidString(value) {
+			err = validateValue(description, value, "body")
+		} else {
+			raw, _ := json.Marshal(value)
+			err = ValidateJSON(description, raw)
+		}
+		if err != nil {
+			return name, err
+		}
+	}
+	return "", nil
 }
 
 func responseObject(required []string, properties map[string]any) map[string]any {

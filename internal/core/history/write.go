@@ -70,8 +70,8 @@ func (b *historyBuckets) add(sample historySample) {
 	b.rows = append(b.rows, historyAggregate{key, 1, sample.value, sample.value, sample.value})
 }
 
-func (s Store) appendSnapshots(ctx context.Context, batch []snapshotWrite) error {
-	if s.DB == nil {
+func (w *BatchWriter) appendSnapshots(ctx context.Context, batch []snapshotWrite) error {
+	if w.store.DB == nil || w.store.Reader == nil {
 		return errors.New("metric history database unavailable")
 	}
 	samples := make([]historySample, 0, len(batch)*8)
@@ -97,17 +97,13 @@ func (s Store) appendSnapshots(ctx context.Context, batch []snapshotWrite) error
 		return nil
 	}
 
-	tx, err := s.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin metric history insert: %w", err)
-	}
-	defer tx.Rollback()
-	cursors, keys, err := readHistoryCursors(ctx, tx, samples)
+	cursors, err := readHistoryCursors(ctx, w.store.Reader, samples)
 	if err != nil {
 		return fmt.Errorf("read metric history cursors: %w", err)
 	}
 	minute := historyBuckets{index: make(map[bucketIdentity]int)}
 	fine := historyBuckets{index: make(map[bucketIdentity]int)}
+	var changed []metricIdentity
 	for _, item := range samples {
 		if !item.sampledAt.IsZero() {
 			key := item.cursorIdentity()
@@ -115,6 +111,9 @@ func (s Store) appendSnapshots(ctx context.Context, batch []snapshotWrite) error
 			timestamp := item.sampledAt.UnixNano()
 			if cursor.valid && cursor.timestamp == timestamp {
 				continue
+			}
+			if !cursor.changed {
+				changed = append(changed, key)
 			}
 			cursors[key] = historyCursor{timestamp: timestamp, valid: true, changed: true}
 		}
@@ -124,13 +123,25 @@ func (s Store) appendSnapshots(ctx context.Context, batch []snapshotWrite) error
 			minute.add(item)
 		}
 	}
-	if err := writeHistoryCursors(ctx, tx, cursors, keys); err != nil {
+	cursorArgs := make([]any, 0, len(changed)*3)
+	for _, key := range changed {
+		cursorArgs = append(cursorArgs, key.node, key.key, cursors[key].timestamp)
+	}
+	minuteArgs, fineArgs := historyBucketArgs(minute.rows), historyBucketArgs(fine.rows)
+	tx, err := w.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin metric history insert: %w", err)
+	}
+	defer tx.Rollback()
+	const insertCursor = "INSERT INTO metric_sample_cursor(node_id,metric_key,sampled_at) VALUES "
+	const updateCursor = " ON CONFLICT(node_id,metric_key) DO UPDATE SET sampled_at=excluded.sampled_at WHERE excluded.sampled_at!=metric_sample_cursor.sampled_at"
+	if err := execHistoryRows(ctx, tx, insertCursor, "(?,?,?)", updateCursor, 3, cursorArgs); err != nil {
 		return fmt.Errorf("write metric history cursors: %w", err)
 	}
-	if err := writeHistoryBuckets(ctx, tx, "metrics_minute", minute.rows); err != nil {
+	if err := writeHistoryBuckets(ctx, tx, "metrics_minute", minuteArgs); err != nil {
 		return fmt.Errorf("append minute metric history: %w", err)
 	}
-	if err := writeHistoryBuckets(ctx, tx, "metrics_fine", fine.rows); err != nil {
+	if err := writeHistoryBuckets(ctx, tx, "metrics_fine", fineArgs); err != nil {
 		return fmt.Errorf("append fine metric history: %w", err)
 	}
 	for _, record := range recordings {
@@ -144,81 +155,74 @@ func (s Store) appendSnapshots(ctx context.Context, batch []snapshotWrite) error
 	return nil
 }
 
-func readHistoryCursors(ctx context.Context, tx *sql.Tx, samples []historySample) (map[metricIdentity]historyCursor, []metricIdentity, error) {
+func readHistoryCursors(ctx context.Context, reader *sql.DB, samples []historySample) (map[metricIdentity]historyCursor, error) {
 	cursors := make(map[metricIdentity]historyCursor, len(samples))
-	keys := make([]metricIdentity, 0, len(samples))
+	nodes := make(map[string]struct{})
+	var args []any
 	for _, item := range samples {
 		if item.sampledAt.IsZero() {
 			continue
 		}
-		key := item.cursorIdentity()
-		if _, ok := cursors[key]; !ok {
-			keys = append(keys, key)
-			cursors[key] = historyCursor{}
+		if _, ok := nodes[item.metric.node]; !ok {
+			nodes[item.metric.node] = struct{}{}
+			args = append(args, item.metric.node)
 		}
 	}
-	args := make([]any, 0, historySQLChunk*2)
-	for group := range slices.Chunk(keys, historySQLChunk) {
-		args = args[:0]
-		for _, key := range group {
-			args = append(args, key.node, key.key)
-		}
-		query := "WITH targets(node_id,metric_key) AS (VALUES " + sqlRows("(?,?)", len(group)) +
-			") SELECT c.node_id,c.metric_key,c.sampled_at FROM targets CROSS JOIN metric_sample_cursor c ON c.node_id=targets.node_id AND c.metric_key=targets.metric_key"
-		rows, err := tx.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var key metricIdentity
-			var timestamp int64
-			if err := rows.Scan(&key.node, &key.key, &timestamp); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			cursors[key] = historyCursor{timestamp: timestamp, valid: true}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, nil, err
-		}
-		rows.Close()
+	if len(args) == 0 {
+		return cursors, nil
 	}
-	return cursors, keys, nil
+	query := "SELECT node_id,metric_key,sampled_at FROM metric_sample_cursor WHERE node_id IN (" + sqlRows("?", len(args)) + ")"
+	rows, err := reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key metricIdentity
+		var timestamp int64
+		if err := rows.Scan(&key.node, &key.key, &timestamp); err != nil {
+			return nil, err
+		}
+		cursors[key] = historyCursor{timestamp: timestamp, valid: true}
+	}
+	return cursors, rows.Err()
 }
 
-func writeHistoryCursors(ctx context.Context, tx *sql.Tx, cursors map[metricIdentity]historyCursor, keys []metricIdentity) error {
-	const insert = "INSERT INTO metric_sample_cursor(node_id,metric_key,sampled_at) VALUES "
-	const update = " ON CONFLICT(node_id,metric_key) DO UPDATE SET sampled_at=excluded.sampled_at WHERE excluded.sampled_at!=metric_sample_cursor.sampled_at"
-	args := make([]any, 0, historySQLChunk*3)
-	for group := range slices.Chunk(keys, historySQLChunk) {
-		args = args[:0]
-		for _, key := range group {
-			if cursor := cursors[key]; cursor.changed {
-				args = append(args, key.node, key.key, cursor.timestamp)
-			}
-		}
-		if len(args) != 0 {
-			if _, err := tx.ExecContext(ctx, insert+sqlRows("(?,?,?)", len(args)/3)+update, args...); err != nil {
-				return err
-			}
-		}
+func historyBucketArgs(rows []historyAggregate) []any {
+	args := make([]any, 0, len(rows)*7)
+	for _, row := range rows {
+		args = append(args, row.node, row.key, row.bucket, row.count, row.sum, row.minimum, row.maximum)
 	}
-	return nil
+	return args
 }
 
-func writeHistoryBuckets(ctx context.Context, tx *sql.Tx, table string, rows []historyAggregate) error {
+func writeHistoryBuckets(ctx context.Context, tx *sql.Tx, table string, args []any) error {
 	const columns = "(node_id,metric_key,bucket_at,sample_count,sample_sum,minimum,maximum) VALUES "
 	const update = " ON CONFLICT(node_id,metric_key,bucket_at) DO UPDATE SET " +
 		"sample_count=sample_count+excluded.sample_count,sample_sum=sample_sum+excluded.sample_sum," +
 		"minimum=MIN(minimum,excluded.minimum),maximum=MAX(maximum,excluded.maximum)"
-	args := make([]any, 0, historySQLChunk*7)
-	for group := range slices.Chunk(rows, historySQLChunk) {
-		args = args[:0]
-		for _, row := range group {
-			args = append(args, row.node, row.key, row.bucket, row.count, row.sum, row.minimum, row.maximum)
+	return execHistoryRows(ctx, tx, "INSERT INTO "+table+columns, "(?,?,?,?,?,?,?)", update, 7, args)
+}
+
+func execHistoryRows(ctx context.Context, tx *sql.Tx, insert, row, update string, width int, args []any) error {
+	fullSize := historySQLChunk * width
+	var statement *sql.Stmt
+	if len(args) >= 2*fullSize {
+		var err error
+		statement, err = tx.PrepareContext(ctx, insert+sqlRows(row, historySQLChunk)+update)
+		if err != nil {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO "+table+columns+sqlRows("(?,?,?,?,?,?,?)", len(group))+update, args...); err != nil {
+		defer statement.Close()
+	}
+	for group := range slices.Chunk(args, fullSize) {
+		var err error
+		if statement != nil && len(group) == fullSize {
+			_, err = statement.ExecContext(ctx, group...)
+		} else {
+			_, err = tx.ExecContext(ctx, insert+sqlRows(row, len(group)/width)+update, group...)
+		}
+		if err != nil {
 			return err
 		}
 	}

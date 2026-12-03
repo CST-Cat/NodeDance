@@ -83,7 +83,7 @@ func (s Store) Recording(ctx context.Context, node string, from, to time.Time) (
 	if node == "" || from.IsZero() || !from.Before(to) || to.Sub(from) > time.Hour {
 		return out, ErrInvalidQuery
 	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT received_at,boot_id,snapshot_json FROM observation_frames WHERE node_id=? AND received_at>=? AND received_at<=? ORDER BY received_at LIMIT 601`, node, from.UnixNano(), to.UnixNano())
+	rows, err := s.Reader.QueryContext(ctx, `SELECT received_at,boot_id,snapshot_json FROM observation_frames WHERE node_id=? AND received_at>=? AND received_at<=? ORDER BY received_at LIMIT 601`, node, from.UnixNano(), to.UnixNano())
 	if err != nil {
 		return out, err
 	}
@@ -113,7 +113,7 @@ func (s Store) Recording(ctx context.Context, node string, from, to time.Time) (
 	if err != nil {
 		return out, err
 	}
-	rows, err = s.DB.QueryContext(ctx, `SELECT occurred_at,metric_key,value FROM observation_incidents WHERE node_id=? AND occurred_at>=? AND occurred_at<=? ORDER BY occurred_at LIMIT 201`, node, from.UnixNano(), to.UnixNano())
+	rows, err = s.Reader.QueryContext(ctx, `SELECT occurred_at,metric_key,value FROM observation_incidents WHERE node_id=? AND occurred_at>=? AND occurred_at<=? ORDER BY occurred_at LIMIT 201`, node, from.UnixNano(), to.UnixNano())
 	if err != nil {
 		return out, err
 	}
@@ -136,7 +136,7 @@ func (s Store) Recording(ctx context.Context, node string, from, to time.Time) (
 	if err != nil {
 		return out, err
 	}
-	rows, err = s.DB.QueryContext(ctx, `SELECT occurred_at,action,outcome FROM audit_entries WHERE target_id=? AND occurred_at>=? AND occurred_at<=? ORDER BY occurred_at LIMIT 201`, node, from.UnixNano(), to.UnixNano())
+	rows, err = s.Reader.QueryContext(ctx, `SELECT occurred_at,action,outcome FROM audit_entries WHERE target_id=? AND occurred_at>=? AND occurred_at<=? ORDER BY occurred_at LIMIT 201`, node, from.UnixNano(), to.UnixNano())
 	if err != nil {
 		return out, err
 	}
@@ -287,7 +287,7 @@ func (s Store) Analyze(ctx context.Context, node, key string, now time.Time, cap
 	}
 	from := now.Add(-24 * time.Hour)
 	var epoch int64
-	if err := s.DB.QueryRowContext(ctx, `SELECT started_at FROM observation_epoch WHERE node_id=?`, node).Scan(&epoch); err == nil {
+	if err := s.Reader.QueryRowContext(ctx, `SELECT started_at FROM observation_epoch WHERE node_id=?`, node).Scan(&epoch); err == nil {
 		if at := time.Unix(0, epoch); at.After(from) {
 			from = at
 		}

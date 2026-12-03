@@ -3,11 +3,12 @@ package audit
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 )
 
 const (
-	maxAuditBatch  = 32
+	maxAuditBatch  = 128
 	auditBatchWait = 3 * time.Millisecond
 )
 
@@ -75,7 +76,8 @@ func (w *BatchWriter) Run(ctx context.Context) {
 			}
 		}
 		timer.Stop()
-		err := w.commit(ctx, batch)
+		var err error
+		batch, err = w.commit(ctx, batch)
 		for _, entry := range batch {
 			entry.finished <- err
 		}
@@ -83,21 +85,28 @@ func (w *BatchWriter) Run(ctx context.Context) {
 	}
 }
 
-func (w *BatchWriter) commit(ctx context.Context, batch []batchEntry) error {
+func (w *BatchWriter) commit(ctx context.Context, batch []batchEntry) ([]batchEntry, error) {
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return batch, err
 	}
 	defer tx.Rollback()
-	statement, err := tx.PrepareContext(ctx, insertEventSQL)
-	if err != nil {
-		return err
-	}
-	defer statement.Close()
-	for _, entry := range batch {
-		if _, err := statement.ExecContext(ctx, entry.args...); err != nil {
-			return err
+drain:
+	for len(batch) < cap(batch) {
+		select {
+		case entry := <-w.pending:
+			batch = append(batch, entry)
+		default:
+			break drain
 		}
 	}
-	return tx.Commit()
+	args := make([]any, 0, len(batch)*7)
+	for _, entry := range batch {
+		args = append(args, entry.args...)
+	}
+	query := insertEventPrefix + strings.Repeat(insertEventRow+",", len(batch)-1) + insertEventRow
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return batch, err
+	}
+	return batch, tx.Commit()
 }

@@ -82,7 +82,7 @@ type Server struct {
 	guestLimiter               *guestLimiter
 	guestCache                 *guestDisplay
 	guestPolicy                guest.Settings
-	requestSlots               chan struct{}
+	managementAdmission        *managementAdmission
 	agentRequestSlots          chan struct{}
 	agentChannelSlots          chan struct{}
 	jsonReadTimeout            time.Duration
@@ -289,7 +289,7 @@ func New(version string, options Options) (*Server, error) {
 		index:                     index,
 		store:                     store,
 		sessionRefreshes:          make(map[sessionRefreshKey]*sessionRefresh),
-		requestSlots:              make(chan struct{}, options.MaxConcurrentRequests),
+		managementAdmission:       newManagementAdmission(options.MaxConcurrentRequests),
 		agentRequestSlots:         make(chan struct{}, maxConcurrentAgentRequests),
 		agentChannelSlots:         make(chan struct{}, maxConcurrentAgentChannels),
 		jsonReadTimeout:           options.JSONReadTimeout,
@@ -307,7 +307,7 @@ func New(version string, options Options) (*Server, error) {
 		agents:                    agentRepository,
 		metrics:                   coremetrics.NewStore(),
 		countries:                 geolocation.New(),
-		history:                   &corehistory.Store{DB: store.DB},
+		history:                   &corehistory.Store{DB: store.DB, Reader: store.Reader()},
 		dashboardPreferences:      &dashboard.Repository{DB: store.DB, Now: options.Now},
 		docker:                    coredocker.NewStore(),
 		imageAuth:                 make(map[string]pendingImageCredential),
@@ -585,21 +585,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer releaseAgentRequest()
 	} else if r.URL.Path != "/api/v1/health" {
-		if !takeRequestSlot(w, s.requestSlots, "Core request capacity reached") {
+		kind := managementKind(r.Method, operation.Name)
+		if message := s.managementAdmission.acquire(r.Context(), kind, r.Body == nil || r.Body == http.NoBody); message != "" {
+			s.managementAdmission.reject(w, r, kind, message)
 			return
 		}
-		defer func() { <-s.requestSlots }()
+		defer s.managementAdmission.release(kind)
 	}
 	if known {
-		for name, description := range operation.Headers {
-			if value := r.Header.Get(name); value != "" {
-				raw, _ := json.Marshal(value)
-				if err := control.ValidateJSON(description, raw); err != nil {
-					w.Header().Set("Connection", "close")
-					http.Error(w, name+": "+err.Error(), http.StatusBadRequest)
-					return
-				}
-			}
+		if name, err := operation.ValidateHeaders(r.Header); err != nil {
+			w.Header().Set("Connection", "close")
+			http.Error(w, name+": "+err.Error(), http.StatusBadRequest)
+			return
 		}
 	}
 	if releaseAgentRequest != nil {
@@ -745,7 +742,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/ws/") {
-		s.handleWebSocket(w, r)
+		s.handleWebSocket(w, r, operation, known)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") {

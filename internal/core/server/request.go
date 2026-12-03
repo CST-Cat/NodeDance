@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"github.com/CST-Cat/NodeDance/internal/control"
 	"io"
 	"net"
 	"net/http"
+
+	"github.com/CST-Cat/NodeDance/internal/control"
 )
 
 const maxJSONRequest = 16 * 1024
@@ -35,7 +36,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 		return false
 	}
 	if published {
-		if err := control.ValidateJSON(operation.BodySchema, raw); err != nil {
+		if err := operation.ValidateBody(raw); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return false
 		}

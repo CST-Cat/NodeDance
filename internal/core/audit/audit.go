@@ -75,7 +75,9 @@ var outcomes = map[string]struct{}{
 var targetIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 var containerIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
-const insertEventSQL = `INSERT INTO audit_entries(occurred_at, action, outcome, actor_id, remote_addr, target_kind, target_id) VALUES(?, ?, ?, ?, ?, ?, ?)`
+const insertEventPrefix = `INSERT INTO audit_entries(occurred_at, action, outcome, actor_id, remote_addr, target_kind, target_id) VALUES `
+const insertEventRow = `(?, ?, ?, ?, ?, ?, ?)`
+const insertEventSQL = insertEventPrefix + insertEventRow
 
 func Record(ctx context.Context, execer Execer, event Event) error {
 	args, err := eventInsertArgs(event)

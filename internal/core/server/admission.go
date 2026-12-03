@@ -1,13 +1,167 @@
 package server
 
 import (
+	"container/list"
+	"context"
+	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 )
 
 const maxConcurrentAgentRequests = 64
 const maxConcurrentAgentChannels = 1024
 const httpAgentChannelPath = "/api/v1/agents/channel"
+const commandResultWait = 75 * time.Millisecond
+
+type managementRequestKind uint8
+
+const (
+	managementRequest managementRequestKind = iota
+	commandObservation
+	commandResult
+	commandSubmission
+)
+
+type commandResultWaiter struct {
+	ready    chan struct{}
+	admitted bool
+}
+
+type managementAdmission struct {
+	mu              sync.Mutex
+	active          int
+	commands        int
+	submissions     int
+	limit           int
+	commandLimit    int
+	submissionLimit int
+	resultQueue     list.List
+	drains          chan struct{}
+}
+
+func newManagementAdmission(limit int) *managementAdmission {
+	return &managementAdmission{
+		limit: limit, commandLimit: max(1, limit*15/16), submissionLimit: max(1, limit*3/4),
+		drains: make(chan struct{}, 8),
+	}
+}
+
+func managementKind(method, operation string) managementRequestKind {
+	if !strings.HasPrefix(operation, "commands.") || method == http.MethodDelete {
+		return managementRequest
+	}
+	if method == http.MethodPost {
+		return commandSubmission
+	}
+	switch operation {
+	case "commands.get", "commands.queue-get", "commands.batch-status":
+		return commandResult
+	}
+	return commandObservation
+}
+
+func (a *managementAdmission) acquire(ctx context.Context, kind managementRequestKind, bodyless bool) string {
+	a.mu.Lock()
+	message := a.unavailable(kind)
+	if message == "" {
+		a.start(kind)
+		a.mu.Unlock()
+		return ""
+	}
+	if kind != commandResult || !bodyless || a.resultQueue.Len() >= max(1, a.limit/4) {
+		a.mu.Unlock()
+		return message
+	}
+	waiter := &commandResultWaiter{ready: make(chan struct{})}
+	position := a.resultQueue.PushBack(waiter)
+	a.mu.Unlock()
+
+	timer := time.NewTimer(commandResultWait)
+	defer timer.Stop()
+	select {
+	case <-waiter.ready:
+		return ""
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	a.mu.Lock()
+	admitted := waiter.admitted
+	if !admitted {
+		a.resultQueue.Remove(position)
+	}
+	a.mu.Unlock()
+	if admitted {
+		a.release(kind)
+	}
+	return message
+}
+
+func (a *managementAdmission) unavailable(kind managementRequestKind) string {
+	switch {
+	case kind == commandSubmission && a.submissions == a.submissionLimit:
+		return "Core command submission capacity reached"
+	case kind >= commandObservation && a.commands == a.commandLimit:
+		return "Core command capacity reached"
+	case a.active == a.limit:
+		return "Core request capacity reached"
+	}
+	return ""
+}
+
+func (a *managementAdmission) start(kind managementRequestKind) {
+	a.active++
+	if kind >= commandObservation {
+		a.commands++
+	}
+	if kind == commandSubmission {
+		a.submissions++
+	}
+}
+
+func (a *managementAdmission) release(kind managementRequestKind) {
+	a.mu.Lock()
+	a.active--
+	if kind >= commandObservation {
+		a.commands--
+	}
+	if kind == commandSubmission {
+		a.submissions--
+	}
+	if first := a.resultQueue.Front(); first != nil && a.unavailable(commandResult) == "" {
+		waiter := a.resultQueue.Remove(first).(*commandResultWaiter)
+		a.start(commandResult)
+		waiter.admitted = true
+		close(waiter.ready)
+	}
+	a.mu.Unlock()
+}
+
+func (a *managementAdmission) reject(w http.ResponseWriter, r *http.Request, kind managementRequestKind, message string) {
+	if r.Body != nil && r.Body != http.NoBody && !a.drainRejectedBody(w, r, kind) {
+		w.Header().Set("Connection", "close")
+	}
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, message, http.StatusServiceUnavailable)
+}
+
+func (a *managementAdmission) drainRejectedBody(w http.ResponseWriter, r *http.Request, kind managementRequestKind) bool {
+	if kind != commandSubmission || r.ContentLength <= 0 || r.ContentLength > 2048 || r.Close || r.Header.Get("Expect") != "" {
+		return false
+	}
+	select {
+	case a.drains <- struct{}{}:
+	default:
+		return false
+	}
+	defer func() { <-a.drains }()
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Millisecond)); err != nil {
+		return false
+	}
+	_, err := io.CopyN(io.Discard, r.Body, r.ContentLength)
+	return err == nil
+}
 
 func isAgentChannelPath(path string) bool {
 	return path == "/ws/v1/agent" || path == httpAgentChannelPath || strings.HasPrefix(path, httpAgentChannelPath+"/")

@@ -22,7 +22,10 @@ const (
 
 var ErrInvalidQuery = errors.New("metric history query is invalid")
 
-type Store struct{ DB *sql.DB }
+type Store struct {
+	DB     *sql.DB
+	Reader *sql.DB
+}
 
 type Point struct {
 	BucketAt time.Time `json:"bucketAt"`
@@ -120,7 +123,7 @@ func (s Store) QueryKeys(ctx context.Context, nodeID, resolution string, from, t
 	return s.query(ctx, nodeID, resolution, from, to, keys)
 }
 func (s Store) query(ctx context.Context, nodeID, resolution string, from, to time.Time, selected []string) (Response, error) {
-	if s.DB == nil || nodeID == "" || from.IsZero() || to.IsZero() || !from.Before(to) {
+	if s.Reader == nil || nodeID == "" || from.IsZero() || to.IsZero() || !from.Before(to) {
 		return Response{}, ErrInvalidQuery
 	}
 	step := MinuteSeconds
@@ -162,7 +165,7 @@ func (s Store) query(ctx context.Context, nodeID, resolution string, from, to ti
 		args = append(args, HourSeconds, HourSeconds, nodeID, fromBucket, toBucketExclusive)
 		args = append(args, filterArgs...)
 	}
-	rows, err := s.DB.QueryContext(ctx, query, args...)
+	rows, err := s.Reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return Response{}, fmt.Errorf("query metric history: %w", err)
 	}
