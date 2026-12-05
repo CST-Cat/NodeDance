@@ -47,6 +47,16 @@ module.exports=async function agentChannel(){
   await agent.open()
   const stranger=await request.newContext()
   try{
+   const sequence=agent.sequence+1,headers={Authorization:'Bearer '+agent.credential,'X-Channel-Sequence':String(agent.write+1),'Content-Type':'application/json'}
+   const raw=JSON.stringify({version:1,type:'heartbeat',generation:agent.generation,sequence,payload:{capabilities:agent.capabilities}})
+   const sendRaw=data=>stranger.post(agent.channel,{headers,data})
+   assert.equal((await sendRaw(raw+' {}')).status(),400)
+   const padded=raw+' \t\r\n'
+   assert.equal((await sendRaw(padded)).status(),204)
+   assert.equal((await sendRaw(padded)).status(),204)
+   assert.equal((await sendRaw(raw)).status(),409)
+   assert.equal((await agent.receiveType('heartbeat_ack')).sequence,sequence)
+   agent.sequence=sequence;agent.write++
    const crossed=await stranger.post(agent.channel,{headers:{Authorization:'Bearer '+other.credential,'X-Channel-Sequence':'1'},data:{version:1,type:'heartbeat',generation:agent.generation,sequence:99,payload:{capabilities:agent.capabilities}}});assert.equal(crossed.status(),410,'Another Agent credential cannot write into this channel')
    const anonymous=await stranger.post(agent.channel,{data:{version:1,type:'heartbeat',generation:agent.generation,sequence:99,payload:{capabilities:agent.capabilities}}});assert.equal(anonymous.status(),401)
    const forged=await stranger.post(core.base+'/api/v1/agents/channel',{headers:{Authorization:'Bearer '+crypto.randomBytes(32).toString('hex')},data:{version:1,type:'hello',payload:{agentId:agent.agentId,nodeId:agent.nodeId,agentVersion:'agent-v0.1.10',capabilities:agent.capabilities}}});assert.equal(forged.status(),401)

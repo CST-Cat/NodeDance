@@ -1,11 +1,9 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -29,7 +27,7 @@ type agentConnection struct {
 	hostWaiters              map[string]chan protocol.HostResponse
 	updateMu                 sync.Mutex
 	updateWaiters            map[string]chan update.Response
-	conn                     protocol.AgentChannel
+	conn                     coreAgentChannel
 	ctx                      context.Context
 	cancel                   context.CancelFunc
 	agentID                  string
@@ -182,10 +180,35 @@ func (c *agentConnection) applyCapabilityReport(capabilities []string) error {
 
 func knownAgentCapability(capability string) bool { return protocol.KnownCapability(capability) }
 
+type coreAgentChannel interface {
+	readFrame(context.Context) agentRead
+	Write(context.Context, websocket.MessageType, []byte) error
+	Close(websocket.StatusCode, string) error
+	CloseNow() error
+}
+
 type agentRead struct {
-	typeID websocket.MessageType
-	data   []byte
-	err    error
+	envelope protocol.Envelope
+	err      error
+	invalid  websocket.StatusCode
+}
+
+type websocketAgentChannel struct{ *websocket.Conn }
+
+func (c websocketAgentChannel) readFrame(ctx context.Context) agentRead {
+	messageType, raw, err := c.Read(ctx)
+	if err != nil {
+		return agentRead{err: err}
+	}
+	defer clear(raw)
+	if messageType != websocket.MessageText {
+		return agentRead{invalid: websocket.StatusUnsupportedData}
+	}
+	envelope, err := decodeAgentEnvelope(raw)
+	if err != nil {
+		return agentRead{invalid: websocket.StatusInvalidFramePayloadData}
+	}
+	return agentRead{envelope: envelope}
 }
 
 func (c *agentConnection) close() {
@@ -467,7 +490,7 @@ func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request, re
 	}
 	defer s.releaseAgentChannel()
 	remoteAddr := s.effectiveRemoteAddr(r)
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionContextTakeover})
+	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionNoContextTakeover})
 	if err != nil {
 		return
 	}
@@ -475,29 +498,24 @@ func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request, re
 	defer conn.Close(websocket.StatusNormalClosure, "Agent connection closed")
 
 	releaseRequest()
-	s.serveAgentChannel(r.Context(), conn, identity, digest, remoteAddr)
+	s.serveAgentChannel(r.Context(), websocketAgentChannel{conn}, identity, digest, remoteAddr)
 }
 
-func (s *Server) serveAgentChannel(parent context.Context, conn protocol.AgentChannel, identity agents.Identity, digest []byte, remoteAddr string) {
+func (s *Server) serveAgentChannel(parent context.Context, conn coreAgentChannel, identity agents.Identity, digest []byte, remoteAddr string) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	firstCtx, firstCancel := context.WithTimeout(ctx, agentHelloTimeout)
-	messageType, raw, err := conn.Read(firstCtx)
+	message := conn.readFrame(firstCtx)
 	firstCancel()
-	if err != nil {
-		s.closeAgentProtocol(conn, protocolCloseStatus(err), "Agent hello was not received")
+	if message.err != nil {
+		s.closeAgentProtocol(conn, protocolCloseStatus(message.err), "Agent hello was not received")
 		return
 	}
-	if messageType != websocket.MessageText {
-		s.closeAgentProtocol(conn, websocket.StatusUnsupportedData, "Agent messages must be text JSON")
+	if message.invalid != 0 {
+		s.rejectAgentFrame(ctx, conn, message.invalid, "hello")
 		return
 	}
-	envelope, err := decodeAgentEnvelope(raw)
-	if err != nil {
-		s.writeAgentError(ctx, conn, "invalid_json", "Agent hello is invalid")
-		s.closeAgentProtocol(conn, websocket.StatusInvalidFramePayloadData, "invalid Agent hello")
-		return
-	}
+	envelope := message.envelope
 	if envelope.Version < protocol.MinimumVersion || envelope.Version > protocol.CurrentVersion {
 		s.writeAgentError(ctx, conn, "incompatible_protocol", "Agent protocol version is not supported")
 		s.closeAgentProtocol(conn, websocket.StatusPolicyViolation, "incompatible Agent protocol")
@@ -595,13 +613,13 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 	readMessages := make(chan agentRead, 1)
 	go func() {
 		for {
-			messageType, data, err := connection.conn.Read(ctx)
+			message := connection.conn.readFrame(ctx)
 			select {
-			case readMessages <- agentRead{typeID: messageType, data: data, err: err}:
+			case readMessages <- message:
 			case <-ctx.Done():
 				return
 			}
-			if err != nil {
+			if message.err != nil || message.invalid != 0 {
 				return
 			}
 		}
@@ -652,16 +670,11 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 			if message.err != nil {
 				return
 			}
-			if message.typeID != websocket.MessageText {
-				s.closeAgentProtocol(connection.conn, websocket.StatusUnsupportedData, "Agent messages must be text JSON")
+			if message.invalid != 0 {
+				s.rejectAgentFrame(ctx, connection.conn, message.invalid, "message")
 				return
 			}
-			envelope, err := decodeAgentEnvelope(message.data)
-			if err != nil {
-				s.writeAgentError(ctx, connection.conn, "invalid_json", "Agent message is invalid")
-				s.closeAgentProtocol(connection.conn, websocket.StatusInvalidFramePayloadData, "invalid Agent message")
-				return
-			}
+			envelope := message.envelope
 			if envelope.Version < protocol.MinimumVersion || envelope.Version > protocol.CurrentVersion {
 				s.writeAgentError(ctx, connection.conn, "incompatible_protocol", "Agent protocol version is not supported")
 				s.closeAgentProtocol(connection.conn, websocket.StatusPolicyViolation, "incompatible Agent protocol")
@@ -970,7 +983,7 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 	}
 }
 
-func (s *Server) writeAgentEnvelope(ctx context.Context, conn protocol.AgentChannel, envelope protocol.Envelope) error {
+func (s *Server) writeAgentEnvelope(ctx context.Context, conn coreAgentChannel, envelope protocol.Envelope) error {
 	data, err := json.Marshal(envelope)
 	if err != nil {
 		return err
@@ -981,30 +994,28 @@ func (s *Server) writeAgentEnvelope(ctx context.Context, conn protocol.AgentChan
 	return conn.Write(writeCtx, websocket.MessageText, data)
 }
 
-func (s *Server) writeAgentError(ctx context.Context, conn protocol.AgentChannel, code, message string) {
+func (s *Server) writeAgentError(ctx context.Context, conn coreAgentChannel, code, message string) {
 	envelope := protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeProtocolError, Payload: marshalAgentPayload(protocol.ProtocolError{Code: code, Message: message})}
 	_ = s.writeAgentEnvelope(ctx, conn, envelope)
 }
 
-func (s *Server) closeAgentProtocol(conn protocol.AgentChannel, status websocket.StatusCode, message string) {
+func (s *Server) closeAgentProtocol(conn coreAgentChannel, status websocket.StatusCode, message string) {
 	_ = conn.Close(status, message)
+}
+
+func (s *Server) rejectAgentFrame(ctx context.Context, conn coreAgentChannel, invalid websocket.StatusCode, subject string) {
+	if invalid == websocket.StatusUnsupportedData {
+		s.closeAgentProtocol(conn, invalid, "Agent messages must be text JSON")
+		return
+	}
+	s.writeAgentError(ctx, conn, "invalid_json", "Agent "+subject+" is invalid")
+	s.closeAgentProtocol(conn, invalid, "invalid Agent "+subject)
 }
 
 func decodeAgentEnvelope(raw []byte) (protocol.Envelope, error) {
 	var envelope protocol.Envelope
-	if len(raw) == 0 || len(raw) > protocol.MaxMessageBytes {
-		return envelope, errors.New("Agent frame length is invalid")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&envelope); err != nil {
-		return envelope, err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return envelope, errors.New("trailing Agent JSON data")
-	}
-	return envelope, nil
+	err := decodeAgentPayloadLimit(raw, &envelope, protocol.MaxMessageBytes)
+	return envelope, err
 }
 
 func decodeAgentPayload(raw json.RawMessage, target any) error {
@@ -1014,16 +1025,7 @@ func decodeAgentPayloadLimit(raw json.RawMessage, target any, limit int) error {
 	if len(raw) == 0 || len(raw) > limit {
 		return errors.New("Agent payload length is invalid")
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		return errors.New("trailing Agent payload data")
-	}
-	return nil
+	return decodeSingleJSON(raw, target)
 }
 
 func marshalAgentPayload(value any) json.RawMessage {

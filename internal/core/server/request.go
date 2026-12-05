@@ -41,16 +41,21 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 			return false
 		}
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
-		return false
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+	if err := decodeSingleJSON(raw, target); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return false
 	}
 	return true
+}
+
+func decodeSingleJSON(raw []byte, target any) error {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return errors.New("trailing JSON data")
+	}
+	return nil
 }

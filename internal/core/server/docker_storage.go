@@ -1,13 +1,11 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"time"
 
 	coredocker "github.com/CST-Cat/NodeDance/internal/core/docker"
@@ -146,7 +144,7 @@ func loadDockerNodes(ctx context.Context, db *sql.DB) ([]coredocker.PersistedNod
 		}
 		if healthRaw.Valid {
 			var health protocol.DockerHealth
-			if err := decodePersistedJSON([]byte(healthRaw.String), &health); err != nil {
+			if err := decodeSingleJSON([]byte(healthRaw.String), &health); err != nil {
 				return nil, fmt.Errorf("decode persisted Docker health: %w", err)
 			}
 			saved.Health = &health
@@ -173,7 +171,7 @@ func loadDockerNodes(ctx context.Context, db *sql.DB) ([]coredocker.PersistedNod
 			return nil, errors.New("Docker inventory references missing node state")
 		}
 		var record coredocker.ContainerRecord
-		if err := decodePersistedJSON(raw, &record); err != nil {
+		if err := decodeSingleJSON(raw, &record); err != nil {
 			return nil, fmt.Errorf("decode persisted Docker container: %w", err)
 		}
 		if record.Container.ID != containerID {
@@ -189,20 +187,4 @@ func loadDockerNodes(ctx context.Context, db *sql.DB) ([]coredocker.PersistedNod
 		result = append(result, *saved)
 	}
 	return result, nil
-}
-
-func decodePersistedJSON(raw []byte, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return errors.New("persisted JSON has trailing data")
-		}
-		return err
-	}
-	return nil
 }

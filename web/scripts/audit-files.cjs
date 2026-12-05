@@ -70,8 +70,12 @@ async function stop(p){if(!p||p.exitCode!==null)return;p.kill('SIGTERM');await P
   for(const name of ['files.download','files.preview'])assert.equal((await context.request.get(endpoint(name,{path:'/missing.txt'}))).status(),404,'Missing downloads preserve Agent not-found semantics')
   const preview=await context.request.get(endpoint('files.preview',{path:'/image.png'}),{headers:{Range:'bytes=0-7'}});assert.equal(preview.status(),206);assert.ok(preview.headers()['content-security-policy'].includes('sandbox'))
   const visitor=await browser.newContext({locale:'en-US'});assert.equal((await visitor.request.get(endpoint('files.preview',{path:'/image.png'}))).status(),401)
-  const page=await context.newPage();page.setDefaultTimeout(15000);const errors=[],externalRequests=[],scripts=[];let frameLoads=0,bundleLoads=0;
+  const page=await context.newPage();page.setDefaultTimeout(15000);const errors=[],externalRequests=[],scripts=[],nativeUIRequests=[];let frameLoads=0,bundleLoads=0;
   page.on('pageerror',error=>errors.push(error.message));page.on('request',request=>{const pathname=new URL(request.url()).pathname;if(pathname==='/vendor/elfinder-commands/')frameLoads++;if(pathname==='/vendor/elfinder/elfinder.js')bundleLoads++;if(request.resourceType()==='script')scripts.push(pathname);if(request.url().startsWith('http')&&new URL(request.url()).origin!==base)externalRequests.push(request.url())});
+  page.on('request',request=>{
+   const pathname=new URL(request.url()).pathname
+   if(pathname.startsWith('/vendor/elfinder/css/')||pathname==='/vendor/elfinder/editors.default.js')nativeUIRequests.push(pathname)
+  })
   await page.goto(base+`/#/nodes?node=${node}&section=files`);
   const browserUI=page.getByTestId('node-files');await browserUI.locator('[data-file-name="hello.txt"]').waitFor();
   if(process.env.NODEDANCE_AUDIT_FILE_TRANSFER_ONLY==='1'){await require('./file-transfer-regressions.cjs')({page,browserUI,files,endpoint,sourceFile:'hello.txt'});return}
@@ -276,6 +280,7 @@ async function stop(p){if(!p||p.exitCode!==null)return;p.kill('SIGTERM');await P
   await picker.locator('[data-file-name="browser-dir"]').click();await picker.getByTestId('compose-directory-use').click();assert.equal(await page.getByTestId('compose-workdir').inputValue(),'/browser-dir');assert.equal(await form.locator('textarea').inputValue(),'services: {} # preserved draft');
   await setBrowserLanguage(page,'zh-CN');await page.getByTestId('compose-directory-open').click();await page.getByRole('dialog').last().getByRole('button',{name:'新建文件夹',exact:true}).waitFor();await page.keyboard.press('Escape');await setBrowserLanguage(page,'en');
   assert.deepEqual(errors,[]);assert.deepEqual(externalRequests,[],'All file UI and headless image assets are local');assert.equal(await page.evaluate(()=>typeof window.jQuery),'undefined','Command dependencies remain isolated from the management document');
+  assert.deepEqual(nativeUIRequests,[],'File commands do not request native elFinder UI assets');
   console.log('File audit passed: isolated real Core/root Agent; shadcn browsing, selection, dialogs, directory picker, text/image editing, conflicts, uploads/downloads, task execution, all archive formats, pagination/search, passive preview, themes and narrow layouts.');
  }catch(error){if(browser){const p=browser.contexts()[0]?.pages()[0];if(p){fs.writeFileSync(path.join(artifacts,'failure.html'),await p.content());console.error('File browser state:',p.url(),(await p.locator('body').innerText()).slice(-2000));}};throw error}
  finally{if(browser)await browser.close();await stop(agent);await stop(core);execFileSync('sudo',['rm','-rf','--',dir,state])}

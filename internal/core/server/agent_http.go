@@ -22,7 +22,7 @@ type httpAgentChannel struct {
 	cancel    context.CancelFunc
 	agentID   string
 	nodeID    string
-	in        chan []byte
+	in        chan protocol.Envelope
 	out       chan []byte
 	pollMu    sync.Mutex
 	sendMu    sync.Mutex
@@ -32,17 +32,16 @@ type httpAgentChannel struct {
 	writeHash [32]byte
 }
 
-func (c *httpAgentChannel) SetReadLimit(int64)                       {}
 func (c *httpAgentChannel) Close(websocket.StatusCode, string) error { return c.CloseNow() }
 func (c *httpAgentChannel) CloseNow() error                          { c.cancel(); return nil }
-func (c *httpAgentChannel) Read(ctx context.Context) (websocket.MessageType, []byte, error) {
+func (c *httpAgentChannel) readFrame(ctx context.Context) agentRead {
 	select {
-	case b := <-c.in:
-		return websocket.MessageText, b, nil
+	case envelope := <-c.in:
+		return agentRead{envelope: envelope}
 	case <-ctx.Done():
-		return 0, nil, ctx.Err()
+		return agentRead{err: ctx.Err()}
 	case <-c.ctx.Done():
-		return 0, nil, errors.New("HTTP Agent channel closed")
+		return agentRead{err: c.ctx.Err()}
 	}
 }
 func (c *httpAgentChannel) Write(ctx context.Context, _ websocket.MessageType, b []byte) error {
@@ -56,26 +55,28 @@ func (c *httpAgentChannel) Write(ctx context.Context, _ websocket.MessageType, b
 		return errors.New("HTTP Agent channel closed")
 	}
 }
-func readHTTPAgentFrame(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+func readHTTPAgentFrame(w http.ResponseWriter, r *http.Request) (protocol.Envelope, [32]byte, error) {
 	body := io.Reader(http.MaxBytesReader(w, r.Body, protocol.MaxMessageBytes))
 	if r.Header.Get("Content-Encoding") == "gzip" {
 		gz, e := gzip.NewReader(body)
 		if e != nil {
-			return nil, e
+			return protocol.Envelope{}, [32]byte{}, e
 		}
 		defer gz.Close()
 		body = gz
 	} else if r.Header.Get("Content-Encoding") != "" {
-		return nil, errors.New("unsupported encoding")
+		return protocol.Envelope{}, [32]byte{}, errors.New("unsupported encoding")
 	}
 	b, e := io.ReadAll(io.LimitReader(body, protocol.MaxMessageBytes+1))
 	if e != nil || len(b) > protocol.MaxMessageBytes {
-		return nil, errors.New("invalid Agent frame size")
+		return protocol.Envelope{}, [32]byte{}, errors.New("invalid Agent frame size")
 	}
-	if _, e := decodeAgentEnvelope(b); e != nil {
-		return nil, e
+	defer clear(b)
+	envelope, err := decodeAgentEnvelope(b)
+	if err != nil {
+		return protocol.Envelope{}, [32]byte{}, err
 	}
-	return b, nil
+	return envelope, sha256.Sum256(b), nil
 }
 func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, releaseRequest func()) {
 	if r.Header.Get("Origin") != "" {
@@ -99,12 +100,11 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, "method not allowed", 405)
 			return
 		}
-		b, e := readHTTPAgentFrame(w, r)
+		envelope, _, e := readHTTPAgentFrame(w, r)
 		if e != nil {
 			http.Error(w, "invalid Agent hello", 400)
 			return
 		}
-		envelope, _ := decodeAgentEnvelope(b)
 		if envelope.Type != protocol.TypeHello {
 			http.Error(w, "hello required", 400)
 			return
@@ -119,14 +119,14 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, 
 		}
 		ctx, cancel := context.WithCancel(s.agentContext)
 		remoteAddr := s.effectiveRemoteAddr(r)
-		c := &httpAgentChannel{ctx: ctx, cancel: cancel, agentID: identity.AgentID, nodeID: identity.NodeID, in: make(chan []byte, 32), out: make(chan []byte, 32)}
+		c := &httpAgentChannel{ctx: ctx, cancel: cancel, agentID: identity.AgentID, nodeID: identity.NodeID, in: make(chan protocol.Envelope, 32), out: make(chan []byte, 32)}
 		s.httpChannelsMu.Lock()
 		if s.httpChannels == nil {
 			s.httpChannels = map[string]*httpAgentChannel{}
 		}
 		s.httpChannels[id] = c
 		s.httpChannelsMu.Unlock()
-		c.in <- b
+		c.in <- envelope
 		go func() {
 			defer s.releaseAgentChannel()
 			defer cancel()
@@ -152,7 +152,7 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, 
 	w.Header().Set("Cache-Control", "no-store")
 	switch r.Method {
 	case "POST":
-		b, e := readHTTPAgentFrame(w, r)
+		envelope, hash, e := readHTTPAgentFrame(w, r)
 		if e != nil {
 			http.Error(w, "invalid Agent frame", 400)
 			return
@@ -162,7 +162,6 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, 
 			http.Error(w, "sequence required", 400)
 			return
 		}
-		hash := sha256.Sum256(b)
 		c.sendMu.Lock()
 		defer c.sendMu.Unlock()
 		if seq == c.writeSeq && hash == c.writeHash {
@@ -174,7 +173,7 @@ func (s *Server) handleHTTPAgentChannel(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		select {
-		case c.in <- b:
+		case c.in <- envelope:
 			c.writeSeq = seq
 			c.writeHash = hash
 			w.WriteHeader(204)
