@@ -334,6 +334,20 @@ type CommandJob struct {
 	Error                string     `json:"error,omitempty"`
 	RequestHash          string     `json:"requestHash"`
 }
+
+func (j *CommandJob) CanNotify() bool {
+	if j == nil || j.FinishedAt == nil || len(j.Output) > 1024 || len(j.Error) > 256 || j.AgentStatus != "" || j.Archived {
+		return false
+	}
+	switch j.Status {
+	case "succeeded":
+		return j.ExitCode != nil && *j.ExitCode == 0
+	case "failed", "timed_out", "cancelled", "expired", "interrupted", "unknown":
+		return true
+	}
+	return false
+}
+
 type HostRequest struct {
 	Action         string         `json:"action"`
 	Settings       *AgentSettings `json:"settings,omitempty"`

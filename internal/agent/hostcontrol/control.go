@@ -40,6 +40,7 @@ type Manager struct {
 	wg       sync.WaitGroup
 	archive  *sql.DB
 	history  map[string]protocol.CommandJob
+	results  chan protocol.CommandJob
 }
 
 const commandWorkers = 4
@@ -63,7 +64,7 @@ func Open(ctx context.Context, dir string) (*Manager, error) {
 			cancel()
 		}
 	}()
-	m := &Manager{cancel: cancel, settings: protocol.DefaultAgentSettings(), dir: dir, ctx: ctx, running: map[string]context.CancelFunc{}, history: map[string]protocol.CommandJob{}}
+	m := &Manager{cancel: cancel, settings: protocol.DefaultAgentSettings(), dir: dir, ctx: ctx, running: map[string]context.CancelFunc{}, history: map[string]protocol.CommandJob{}, results: make(chan protocol.CommandJob, 8)}
 	err := localstate.Read(filepath.Join(dir, "settings.json"), &m.settings)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -117,6 +118,11 @@ func (m *Manager) Settings() protocol.AgentSettings {
 	defer m.mu.Unlock()
 	return cloneSettings(m.settings)
 }
+
+func (m *Manager) Results() <-chan protocol.CommandJob {
+	return m.results
+}
+
 func cloneSettings(s protocol.AgentSettings) protocol.AgentSettings {
 	if s.Observability != nil {
 		o := *s.Observability
@@ -487,6 +493,11 @@ func (m *Manager) finishLocked(j protocol.CommandJob) {
 		j.Status = "unknown"
 		j.Error = "command result persistence failed; inspect before issuing a new command"
 		fmt.Fprintln(os.Stderr, "could not persist command result")
+	} else if j.CanNotify() {
+		select {
+		case m.results <- j:
+		default:
+		}
 	}
 	delete(m.running, j.ID)
 	j.Output = ""

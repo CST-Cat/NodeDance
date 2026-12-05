@@ -124,6 +124,33 @@ async function verify() {
     store('agent_crash_during_execution', { starts: 1, repeats: 0, state: unknown.status, agent_state: unknown.agentStatus, recovered_ack_ms: performance.now() - agentRecovery })
 
     const channelCaps = ['agent.heartbeat.v1', 'agent.host.v1', 'agent.command-queue.v1']
+    const reporting = await protocolAgent({ session, displayName: 'Command result notification fixture', capabilities: channelCaps })
+    try {
+      await reporting.open()
+      await reporting.heartbeat()
+      const accepted = enqueue(reporting.nodeId, { script: script('notice'), timeoutSeconds: 15, confirm: true })
+      accepted.catch(() => {})
+      const frame = await reporting.receiveType('host_request')
+      const startedAt = new Date().toISOString()
+      const job = { id: frame.payload.jobId, status: 'succeeded', startedAt, finishedAt: startedAt,
+        requestHash: frame.payload.requestHash, output: 'notified-result', exitCode: 0 }
+      const publish = (requestId, status, result) => reporting.post({ type: 'host_response', requestId, payload: { status, job: result } })
+      assert.equal((await publish(job.id, 200, { ...job, requestHash: '0'.repeat(64), output: 'bad-notice' })).status(), 204)
+      assert.equal((await publish(job.id, 200, job)).status(), 204)
+      assert.equal((await publish(frame.requestId, 202, { id: job.id, status: 'running', startedAt, requestHash: job.requestHash })).status(), 204)
+      assert.equal((await accepted).id, job.id)
+      assert.equal((await read(reporting.nodeId, job.id)).output, job.output)
+      const inspection = read(reporting.nodeId, job.id)
+      inspection.catch(() => {})
+      const query = await reporting.receiveType('host_request')
+      assert.equal(query.payload.action, 'commands.get')
+      assert.equal((await publish(query.requestId, 200, job)).status(), 204)
+      assert.equal((await inspection).output, job.output)
+      store('live_result_notification', { matching_digest_required: true, consumed_once: true, before_receipt: true })
+    } finally {
+      await reporting.close()
+    }
+
     channel = await protocolAgent({ session, displayName: 'Acknowledgement loss fixture', capabilities: channelCaps })
     await channel.open()
     await channel.heartbeat()
@@ -192,11 +219,21 @@ async function verify() {
       const frame = await busy.receiveType('host_request')
       assert.equal(frame.payload.action, 'commands.queue-submit')
       const end = new Date().toISOString()
-      await busy.post({ type: 'host_response', requestId: frame.requestId, payload: { status: 200, job: {
+      const finished = await busy.post({ type: 'host_response', requestId: queued.id, payload: { status: 200, job: {
         id: queued.id, requestHash: frame.payload.requestHash, status: 'succeeded', startedAt: end, finishedAt: end, exitCode: 0,
       } } })
+      assert.equal(finished.status(), 204)
       assert.equal((await reaches(busy.nodeId, queued.id, 'succeeded')).attempts, 1)
-      store('agent_queue_backpressure', { busy_replies: 5, accepted_deliveries: 1 })
+      const receipt = await busy.post({ type: 'host_response', requestId: frame.requestId, payload: { status: 202, job: {
+        id: queued.id, requestHash: frame.payload.requestHash, status: 'running', startedAt: end,
+      } } })
+      assert.equal(receipt.status(), 204)
+      const confirmation = await busy.receiveType('host_request')
+      assert.equal(confirmation.payload.action, 'commands.queue-ack')
+      const acknowledged = await busy.post({ type: 'host_response', requestId: confirmation.requestId, payload: { status: 200 } })
+      assert.equal(acknowledged.status(), 204)
+      await reaches(busy.nodeId, queued.id, 'succeeded', true)
+      store('agent_queue_backpressure', { busy_replies: 5, accepted_deliveries: 1, notified_before_receipt: true, acknowledged: true })
     } finally {
       await busy.close()
     }

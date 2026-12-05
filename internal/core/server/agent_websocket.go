@@ -27,6 +27,7 @@ const agentHelloTimeout = 5 * time.Second
 type agentConnection struct {
 	hostMu                   sync.Mutex
 	hostWaiters              map[string]chan protocol.HostResponse
+	hostResults              *commandResultWindow
 	hostSlots                chan struct{}
 	hostSubmissions          chan struct{}
 	updateMu                 sync.Mutex
@@ -240,6 +241,7 @@ func (c *agentConnection) tryEnqueue(command protocol.Envelope) bool {
 }
 
 func (c *agentConnection) noteHeartbeat(acceptedAt time.Time) {
+	c.expireCommandResults(acceptedAt)
 	select {
 	case c.leaseUpdates <- acceptedAt:
 	default:

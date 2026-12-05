@@ -234,7 +234,7 @@ func (s *Server) handleHostBatchAPI(w http.ResponseWriter, r *http.Request, curr
 					defer func() { <-slots }()
 					ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 					defer cancel()
-					response, e := s.agentHost(ctx, node, commandSubmissionRequest(&spec, batchNodeKey(b.ID, node), protocol.CommandDigest(spec), s.now().UTC().Add(2*time.Minute)))
+					response, _, e := s.sendCommand(ctx, s.agentConnectionForNode(node), commandSubmissionRequest(&spec, batchNodeKey(b.ID, node), protocol.CommandDigest(spec), s.now().UTC().Add(2*time.Minute)), false)
 					result := hostBatchResult{NodeID: node}
 					if e != nil {
 						result.Error = e.Error()

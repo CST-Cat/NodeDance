@@ -23,6 +23,11 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	if c == nil || !c.capabilityEnabled(protocol.CapabilityHost) || c.ctx.Err() != nil {
 		return protocol.HostResponse{}, false, errors.New("Agent host control unavailable")
 	}
+	if req.Action == "commands.get" {
+		if result := c.takeCommandResult(req.JobID, s.now()); result != nil {
+			return protocol.HostResponse{Status: http.StatusOK, Job: result}, false, nil
+		}
+	}
 	if req.Action == "commands.queue-submit" {
 		select {
 		case c.hostSubmissions <- struct{}{}:
@@ -66,6 +71,11 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	}
 	select {
 	case response := <-waiter:
+		if req.Action == "commands.cleanup" && response.Status == http.StatusOK {
+			c.hostMu.Lock()
+			c.hostResults = nil
+			c.hostMu.Unlock()
+		}
 		return response, true, nil
 	case <-ctx.Done():
 		return protocol.HostResponse{}, true, ctx.Err()
@@ -89,6 +99,8 @@ func (s *Server) handleHostResponse(c *agentConnection, e protocol.Envelope) err
 		case waiter <- response:
 		default:
 		}
+	} else if len(e.RequestID) == 64 {
+		s.acceptCommandResult(c, e.RequestID, response)
 	}
 	return nil
 }

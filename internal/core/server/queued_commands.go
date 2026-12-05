@@ -94,7 +94,7 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 				ttl = 120
 			}
 			deadline := s.now().UTC().Add(time.Duration(ttl) * time.Second)
-			result, err := s.agentHost(ctx, nodeID, commandSubmissionRequest(&spec.CommandSpec, key, protocol.CommandDigest(spec.CommandSpec), deadline))
+			result, _, err := s.sendCommand(ctx, s.agentConnectionForNode(nodeID), commandSubmissionRequest(&spec.CommandSpec, key, protocol.CommandDigest(spec.CommandSpec), deadline), false)
 			writeHostCommandResponse(w, result, err)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -499,6 +499,11 @@ func (s *Server) runQueuedCommands() {
 			return
 		case key := <-done:
 			delete(tracked, key)
+		case result := <-s.commandQueueResults:
+			job := dueCommand{node: result.node, agent: result.agent, id: result.job.ID, digest: result.job.RequestHash}
+			if err := s.observeQueuedResult(ctx, job, protocol.HostResponse{Status: http.StatusOK, Job: result.job}); err != nil && ctx.Err() == nil {
+				log.Printf("NodeDance command result notification: %v", err)
+			}
 		case <-s.commandQueueReady:
 		case <-retention.C:
 			if _, err := s.store.DB.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE `+queueExpiredHistory, s.now().Add(-queueRetention).UnixNano()); err != nil && ctx.Err() == nil {
@@ -646,7 +651,7 @@ func (s *Server) dispatchQueuedCommand(ctx context.Context, job dueCommand, c *a
 		return s.queueDefiniteRetry(ctx, job)
 	}
 	req := commandSubmissionRequest(&command, job.key, job.digest, expires)
-	response, sent, err := s.sendAgentHost(requestCtx, c, req)
+	response, sent, err := s.sendCommand(requestCtx, c, req, true)
 	if !sent || err == nil && response.Status == http.StatusTooManyRequests {
 		now := s.now().UTC().UnixNano()
 		_, err := s.store.DB.ExecContext(ctx, `UPDATE queued_host_commands SET status='queued',attempts=attempts-1,reason='waiting_for_agent_capacity',updated_at=?,due_at=? WHERE node_id=? AND job_id=? AND status='dispatching'`, now, min(now+int64(500*time.Millisecond), job.expires), job.node, job.id)
@@ -719,7 +724,14 @@ func (s *Server) saveQueuedResult(ctx context.Context, job dueCommand, status, r
 			next = now.UnixNano()
 		}
 	}
-	_, err := s.store.DB.ExecContext(ctx, `UPDATE queued_host_commands SET status=?,reason=?,result_json=?,command_blob=NULL,updated_at=?,due_at=?,ack_pending=?,ack_at=? WHERE node_id=? AND job_id=? AND status=?`, status, reason, encoded, now.UnixNano(), next, next > 0, acknowledged, job.node, job.id, job.status)
+	const updateResult = `UPDATE queued_host_commands SET status=?,reason=?,result_json=?,command_blob=NULL,updated_at=?,due_at=?,ack_pending=?,ack_at=? WHERE node_id=? AND job_id=?`
+	args := []any{status, reason, encoded, now.UnixNano(), next, next > 0, acknowledged, job.node, job.id}
+	if job.status == "" {
+		_, err := s.store.DB.ExecContext(ctx, updateResult+` AND agent_id=? AND request_hash=? AND status IN `+queueInFlight+`
+			AND EXISTS (SELECT 1 FROM agent_devices a WHERE a.id=queued_host_commands.agent_id AND a.node_id=queued_host_commands.node_id AND a.revoked_at IS NULL)`, append(args, job.agent, job.digest)...)
+		return err
+	}
+	_, err := s.store.DB.ExecContext(ctx, updateResult+` AND status=?`, append(args, job.status)...)
 	return err
 }
 

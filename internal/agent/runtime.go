@@ -368,6 +368,10 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 	ackTimer := time.NewTimer(heartbeatAckTimeout)
 	defer ackTimer.Stop()
 	writer := newSocketEnvelopeWriter(ctx, conn)
+	var commandResults <-chan protocol.CommandJob
+	if hostManager != nil && slices.Contains(negotiatedCapabilities, protocol.CapabilityCommandQueue) {
+		commandResults = hostManager.Results()
+	}
 	defer func() {
 		if !writer.closeAndWait() && returnErr == nil {
 			returnErr = errors.New("Agent WebSocket writer did not stop")
@@ -690,6 +694,13 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 			return nil
 		case <-ackTimer.C:
 			return errors.New("Core heartbeat acknowledgement timed out")
+		case job := <-commandResults:
+			frame := protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeHostResponse, Generation: generation,
+				RequestID: job.ID, Payload: encodePayload(protocol.HostResponse{Status: 200, Job: &job})}
+			select {
+			case writer.high <- envelopeWrite{envelope: frame}:
+			default:
+			}
 		case <-ticker.C:
 			if hostManager != nil && hostManager.Settings().DisableRemoteControl != remoteDisabled {
 				return errors.New("Agent remote control settings changed")
