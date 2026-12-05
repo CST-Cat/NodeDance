@@ -332,46 +332,24 @@ type sessionRefreshKey struct {
 	lastSeen int64
 }
 
-type sessionRefresh struct {
-	done chan struct{}
-	err  error
-}
-
 func (s *Server) refreshSession(ctx context.Context, key sessionRefreshKey, now time.Time) (bool, error) {
-	for ctx.Err() == nil {
-		s.sessionRefreshMu.Lock()
-		pending := s.sessionRefreshes[key]
-		if pending == nil {
-			pending = &sessionRefresh{done: make(chan struct{})}
-			s.sessionRefreshes[key] = pending
-			s.sessionRefreshMu.Unlock()
-
-			result, err := s.store.DB.ExecContext(ctx, `UPDATE browser_sessions SET last_seen_at=? WHERE id=? AND last_seen_at=?`, now.UnixNano(), key.id, key.lastSeen)
-			if err != nil && ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			pending.err = err
-			s.sessionRefreshMu.Lock()
-			delete(s.sessionRefreshes, key)
-			close(pending.done)
-			s.sessionRefreshMu.Unlock()
-			if err != nil {
-				return false, err
-			}
-			changed, _ := result.RowsAffected()
-			return changed != 0, nil
-		}
+	s.sessionRefreshMu.Lock()
+	if _, pending := s.sessionRefreshes[key]; pending {
 		s.sessionRefreshMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case <-pending.done:
-			if !errors.Is(pending.err, context.Canceled) && !errors.Is(pending.err, context.DeadlineExceeded) {
-				return false, pending.err
-			}
-		}
+		return false, nil
 	}
-	return false, ctx.Err()
+	s.sessionRefreshes[key] = struct{}{}
+	s.sessionRefreshMu.Unlock()
+
+	result, err := s.store.DB.ExecContext(ctx, `UPDATE browser_sessions SET last_seen_at=? WHERE id=? AND last_seen_at=?`, now.UnixNano(), key.id, key.lastSeen)
+	s.sessionRefreshMu.Lock()
+	delete(s.sessionRefreshes, key)
+	s.sessionRefreshMu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	changed, _ := result.RowsAffected()
+	return changed != 0, nil
 }
 
 func (s *Server) authenticateRequest(w http.ResponseWriter, r *http.Request, touch bool) (*session, bool) {

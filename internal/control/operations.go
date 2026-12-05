@@ -327,13 +327,9 @@ func buildOperations() []Operation {
 		op("commands.batch-cancel", "DELETE", "/api/v1/commands/batches/{batchId}", "Cancel running commands across a batch", nil),
 		op("commands.cleanup", "POST", node+"/commands/cleanup", "Clean expired command history and compact completed output; retain retry identities within the retention window", nil),
 		op("commands.list", "GET", node+"/commands", "Durable host command history", nil),
-		op("commands.submit", "POST", node+"/commands", "Execute a bounded root host script; confirmation and Idempotency-Key required", schema(protocol.CommandSpec{})),
-		op("commands.enqueue", "POST", node+"/commands/queue", "Persist a confirmed command for the enrolled Agent, with explicit offline consent and expiry", schema(protocol.QueuedCommandSpec{})),
-		op("commands.queue-list", "GET", node+"/commands/queue", "Read the recent durable command queue without output", nil),
-		op("commands.queue-get", "GET", node+"/commands/queue/{jobId}", "Read queued command state and return its persisted result even while offline", nil),
-		op("commands.queue-cancel", "DELETE", node+"/commands/queue/{jobId}", "Cancel a queued command before dispatch", nil),
+		op("commands.submit", "POST", node+"/commands", "Queue a confirmed root script; offline delivery requires explicit consent and expiry", schema(protocol.CommandSubmission{})),
 		op("commands.get", "GET", node+"/commands/{jobId}", "Host command status, exit code and bounded output", nil),
-		op("commands.cancel", "DELETE", node+"/commands/{jobId}", "Cancel a running host command process group", nil),
+		op("commands.cancel", "DELETE", node+"/commands/{jobId}", "Cancel a waiting host command or its running process group", nil),
 		op("nodes.metrics", "GET", node+"/metrics", "Latest host metrics", nil),
 		op("monitoring.settings", "GET", "/api/v1/settings/monitoring", "Monitoring retention settings and available durations", nil),
 		op("monitoring.configure", "PUT", "/api/v1/settings/monitoring", "Set maximum monitoring retention and immediately expire older samples", schema(corehistory.Settings{})),
@@ -472,7 +468,7 @@ func buildOperations() []Operation {
 		switch o.Name {
 		case "feeds.refresh":
 			o.Completion = &CompletionContract{Operation: "feeds.get", Params: map[string]string{"id": "params.id"}, StatusPath: "status", TerminalStatuses: []string{"succeeded", "failed", "canceled", "inactive"}, SuccessStatuses: []string{"succeeded"}}
-		case "probes.batch", "commands.batch", "commands.submit", "commands.enqueue", "updates.apply", "updates.rollback", "updates.delete-backup", "containers.create", "containers.action", "images.pull", "images.delete", "compose.create", "compose.action", "files.action", "files.upload", "files.transfer", "files.transfer-retry", "deployments.create":
+		case "probes.batch", "commands.batch", "commands.submit", "updates.apply", "updates.rollback", "updates.delete-backup", "containers.create", "containers.action", "images.pull", "images.delete", "compose.create", "compose.action", "files.action", "files.upload", "files.transfer", "files.transfer-retry", "deployments.create":
 			o.Idempotent = true
 		}
 		if o.Name == "terminal.open" {

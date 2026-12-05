@@ -109,14 +109,14 @@ The host metric block also reports `diskIO.readBytesPerSecond` and `diskIO.write
 
 诊断实体超过已有载荷预算时，Agent 用二分查找保留可容纳的最大有序前缀，避免每删除一条就重新序列化整个列表。载荷上限、截断标记和缺失数据语义不变。
 
-### Durable host commands / 可离线投递的主机命令
+### Host command queue / 主机命令队列
 
-The operations console and CLI/TUI discover `commands.enqueue`, `commands.queue-list`, `commands.queue-get` and `commands.queue-cancel`. The caller supplies `confirm: true`, `allowOffline: true`, `ttlSeconds` in 1–86400, the usual command and timeout, and a stable `Idempotency-Key`. The scope of a key is one node. Repeating the same intent and TTL returns the same job; changing either yields HTTP 409. `commands.submit` remains the immediate online operation. The durable path requires an Agent that negotiates `agent.command-queue.v1` over the existing authenticated WebSocket or HTTP channel.
+Web, CLI and TUI use `commands.submit`, `commands.list`, `commands.get` and `commands.cancel` for host commands. Submit `confirm: true`, the script and execution timeout, and a stable `Idempotency-Key` scoped to the node. The Agent keeps up to 64 waiting jobs and four active processes. Waiting jobs expire before execution at their queue deadline. The default queue TTL is 120 seconds. Set `allowOffline: true` and `ttlSeconds` in 1–86400 to authorize Core to retain a job for delivery after reconnect. Both policies use the same Agent queue and return the same `job` shape. The Agent advertises `agent.command-queue.v1` on the authenticated WebSocket or HTTP channel.
 
-核心先将任务和管理员审计记录写入同一 SQLite 事务，再返回 HTTP 202。脚本在待发时以 AEAD 加密，并绑定目标设备和作业 ID。每个节点最多 32 个未终结作业，全局最多 256 个，已完成历史保留 7 天，队列表上限 5000 行。节点离线时保留到任务有效期，操作者可在首次分派前取消。分派会再次校验原提交者的管理员权限和设备登记状态。Agent 在执行前核验截止时间，并为收到、执行中和终态保存本地记录。在确定请求未进入 Agent 时最多分派四次，回复不确定时按原 ID 只读对账。执行中断或缺少可验证记录时保留 `unknown`。Core 保存结果后通知 Agent 持久化确认，终态和结果确认是独立状态。时间截止依赖 Core 与 Agent 的系统时钟同步；`commands.queue-get` 可以在 Agent 离线时返回 Core 已保存的结果。
+允许离线投递时，Core 将加密任务和管理员审计写入同一 SQLite 事务后返回 HTTP 202。待投递作业每节点最多 128 个，全局最多 2,048 个。Core 保留已完成历史 7 天，历史和待处理任务合计最多 5,000 条。分派前会重新校验提交者的管理员权限及设备登记。Agent 忙时，任务返回等待队列，保留原有效期和重试额度。回复不确定时，Core 按原作业 ID 只读对账，执行中断或缺少可验证记录时保留 `unknown`。`commands.get` 可在节点离线时读取 Core 保存的结果和 `resultAcknowledgedAt`。
 
-同一设备最多有一项正在分派或等待终态的耐久命令。重连后，先对账旧的执行记录，随后分派仍符合有效期的待发任务。每轮先选每个节点最早可处理的一项，再按到期顺序调度，让有大量积压的节点与轻载节点共享并发机会。离线任务在已有连接、过期或设备撤销时进入处理，不为轮询离线状态周期性更新数据库。
+Core 对同一节点顺序交付它保留的作业，并在不同节点间并发分派。重连后先核对已有执行记录，再交付有效期内的作业。操作者可取消仍留在 Core 或 Agent 队列里的任务，也可向已启动的作业发起取消。Agent 在启动脚本前再次检查有效期并持久化开始状态，重启时将未结作业标为中断。执行时限从作业进入执行槽起算，有效期和状态对账依赖两端时钟同步。
 
 历史表已满时，新任务可以在受理事务中回收腾位所需的已过保留期记录。幂等键先查现有记录，未过保留期或仍需结果确认的记录继续保留。
 
-即时命令的审计记录由 Core 按每批最多 32 条、收集窗口 3 ms 合并提交。每条请求确认审计事务已落盘后才发给 Agent，保存失败返回 HTTP 500。Agent 持久化执行中状态后再次检查耐久命令的投递截止时间。查询本地作业时，记录不存在返回 HTTP 404，存储异常返回 HTTP 500，供 Core 继续核验。
+在线提交由 Core 批量写入审计。审计提交成功后，Core 才把命令交给 Agent。Agent 持久化接收后返回作业 ID。幂等键重试返回原作业，存储异常返回 HTTP 500。

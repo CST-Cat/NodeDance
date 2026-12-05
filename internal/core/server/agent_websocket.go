@@ -27,6 +27,8 @@ const agentHelloTimeout = 5 * time.Second
 type agentConnection struct {
 	hostMu                   sync.Mutex
 	hostWaiters              map[string]chan protocol.HostResponse
+	hostSlots                chan struct{}
+	hostSubmissions          chan struct{}
 	updateMu                 sync.Mutex
 	updateWaiters            map[string]chan update.Response
 	conn                     coreAgentChannel
@@ -565,7 +567,8 @@ func (s *Server) serveAgentChannel(parent context.Context, conn coreAgentChannel
 		imageResponses: make(map[string]imageResponseWaiter),
 		taskSignal:     make(chan struct{}, 1), taskOutstanding: make(map[string]struct{}),
 		taskReconcileOutstanding: make(map[string]struct{}), taskReconcileAttempted: make(map[string]struct{}),
-		commands: make(chan protocol.Envelope, 32), leaseUpdates: make(chan time.Time, 1)}
+		commands: make(chan protocol.Envelope, 32), leaseUpdates: make(chan time.Time, 1),
+		hostSlots: make(chan struct{}, 96), hostSubmissions: make(chan struct{}, 64)}
 	managed.setCapabilities(negotiatedCapabilities)
 	if managed.capabilityEnabled(protocol.CapabilityDocker) {
 		managed.dockerFrames = make(chan dockerFrame, 16)
@@ -616,6 +619,30 @@ func (s *Server) serveAgentChannel(parent context.Context, conn coreAgentChannel
 }
 
 func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnection, identity agents.Identity) {
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer connection.cancel()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case command := <-connection.commands:
+				var err error
+				if command.Generation == connection.generation {
+					err = s.writeAgentEnvelope(ctx, connection.conn, command)
+				}
+				clear(command.Payload)
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		connection.cancel()
+		<-writerDone
+	}()
 	readMessages := make(chan agentRead, 1)
 	go func() {
 		for {
@@ -650,16 +677,6 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 		select {
 		case <-ctx.Done():
 			return
-		case command := <-connection.commands:
-			if command.Generation != connection.generation {
-				clear(command.Payload)
-				continue
-			}
-			err := s.writeAgentEnvelope(ctx, connection.conn, command)
-			clear(command.Payload)
-			if err != nil {
-				return
-			}
 		case <-connection.taskSignal:
 			if connection.capabilityEnabled(protocol.CapabilityTaskBridge) {
 				if err := s.dispatchAgentTasks(ctx, connection, identity); err != nil {

@@ -106,15 +106,13 @@ func describeTransport(o *Operation) {
 				"size": map[string]any{"type": "number", "exclusiveMinimum": 0},
 			},
 		}})
-	case "commands.submit", "commands.batch", "commands.enqueue":
+	case "commands.submit", "commands.batch":
 		o.MaxBodyBytes = protocol.MaxCommandRequestBytes
 		require("script", "timeoutSeconds", "confirm")
 		if o.Name == "commands.batch" {
 			require("nodeIds", "script", "timeoutSeconds", "confirm")
 		}
-		if o.Name == "commands.enqueue" {
-			require("script", "timeoutSeconds", "confirm", "allowOffline", "ttlSeconds")
-			field("allowOffline", map[string]any{"enum": []any{true}})
+		if o.Name == "commands.submit" {
 			field("ttlSeconds", map[string]any{"minimum": 1, "maximum": protocol.CommandQueueMaxTTLSeconds})
 		}
 		field("script", map[string]any{"minLength": 1, "maxBytes": protocol.MaxCommandScriptBytes})
@@ -194,11 +192,7 @@ func describeTransport(o *Operation) {
 	case "commands.submit":
 		completion("commands.get", "jobId", "data.job.id", "job.status")
 		o.Completion.Params["nodeId"] = "params.nodeId"
-		o.Completion.TerminalStatuses = []string{"succeeded", "failed", "cancelled", "timed_out", "interrupted", "unknown"}
-	case "commands.enqueue":
-		completion("commands.queue-get", "jobId", "data.id", "status")
-		o.Completion.Params["nodeId"] = "params.nodeId"
-		o.Completion.TerminalStatuses = []string{"succeeded", "failed", "cancelled", "timed_out", "expired", "unknown"}
+		o.Completion.TerminalStatuses = []string{"succeeded", "failed", "cancelled", "timed_out", "interrupted", "expired", "unknown"}
 	case "deployments.create":
 		completion("deployments.get", "taskId", "data.taskId", "status")
 	case "updates.apply", "updates.rollback":
@@ -405,10 +399,6 @@ func describeResponse(o *Operation) {
 			r["required"] = []string{"status", "job"}
 		}
 		o.ResponseSchema = r
-	case "commands.enqueue", "commands.queue-get", "commands.queue-cancel":
-		o.ResponseSchema = schema(protocol.QueuedCommandJob{})
-	case "commands.queue-list":
-		o.ResponseSchema = list("commands", schema(protocol.QueuedCommandJob{}))
 	case "files.transfer", "files.transfer-retry":
 		o.ResponseSchema = responseObject([]string{"transferred"}, map[string]any{"transferred": map[string]any{"type": "array", "items": responseObject([]string{"sourcePath", "targetPath", "size", "sha256", "taskId", "transport"}, map[string]any{"sourcePath": text, "targetPath": text, "size": map[string]any{"type": "integer"}, "sha256": text, "taskId": text, "transport": text})}, "failed": map[string]any{"type": "array", "items": responseObject([]string{"sourcePath", "error"}, map[string]any{"sourcePath": text, "error": text, "taskId": text})}})
 	case "containers.create", "containers.action", "images.pull", "images.delete", "compose.create", "compose.action", "files.action", "files.upload", "tasks.get", "tasks.cancel":

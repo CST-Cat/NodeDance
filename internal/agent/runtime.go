@@ -351,7 +351,7 @@ func runConnection(ctx context.Context, configPath string, config Config, versio
 const agentHelloDeadline = 5 * time.Second
 
 func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-chan socketRead, generation uint64, configPath string, metricUpdates <-chan hostmetrics.Snapshot, sharedDocker *agentdocker.SDKEngine, taskBridge *taskBridgeRuntime, streamBridge *containerStreamBridge, composeBridge *agentcompose.Bridge, hostShell, nodeID string, fileService *agentfiles.Service, negotiatedCapabilities []string, hostManager *hostcontrol.Manager) (returnErr error) {
-	hostSlots := make(chan struct{}, 8)
+	hostSlots := make(chan struct{}, 128)
 	updateSlots := make(chan struct{}, 2)
 	activeCapabilities := append([]string(nil), negotiatedCapabilities...)
 	dockerEnabled := slices.Contains(activeCapabilities, protocol.CapabilityDocker)

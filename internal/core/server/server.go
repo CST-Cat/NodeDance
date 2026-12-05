@@ -95,8 +95,10 @@ type Server struct {
 	index                      []byte
 	store                      *storage.Store
 	readBrowserSession         *sql.Stmt
+	commandSpoolByID           *sql.Stmt
+	commandSpoolByKey          *sql.Stmt
 	sessionRefreshMu           sync.Mutex
-	sessionRefreshes           map[sessionRefreshKey]*sessionRefresh
+	sessionRefreshes           map[sessionRefreshKey]struct{}
 	dataDir                    string
 	development                bool
 	publicOrigin               string
@@ -190,7 +192,7 @@ func New(version string, options Options) (*Server, error) {
 		options.TransferReadTimeout = 30 * time.Minute
 	}
 	if options.MaxConcurrentRequests == 0 {
-		options.MaxConcurrentRequests = 256
+		options.MaxConcurrentRequests = 768
 	}
 	if options.JSONReadTimeout <= 0 || options.TransferReadTimeout <= 0 || options.MaxConcurrentRequests < 1 || options.MaxConcurrentRequests > 4096 {
 		return nil, errors.New("invalid request resource limits")
@@ -291,7 +293,7 @@ func New(version string, options Options) (*Server, error) {
 		assets:                    newAssetHandler(files),
 		index:                     index,
 		store:                     store,
-		sessionRefreshes:          make(map[sessionRefreshKey]*sessionRefresh),
+		sessionRefreshes:          make(map[sessionRefreshKey]struct{}),
 		managementAdmission:       newManagementAdmission(options.MaxConcurrentRequests),
 		agentRequestSlots:         make(chan struct{}, maxConcurrentAgentRequests),
 		agentChannelSlots:         make(chan struct{}, maxConcurrentAgentChannels),
@@ -437,6 +439,13 @@ func New(version string, options Options) (*Server, error) {
 		_ = store.Close()
 		return nil, fmt.Errorf("prepare browser session query: %w", err)
 	}
+	for statement, query := range map[**sql.Stmt]string{&s.commandSpoolByID: queuedViewByID, &s.commandSpoolByKey: queuedViewByKey} {
+		*statement, err = store.Reader().PrepareContext(context.Background(), query)
+		if err != nil {
+			_ = store.Close()
+			return nil, fmt.Errorf("prepare command state query: %w", err)
+		}
+	}
 	s.agentContext, s.agentCancel = context.WithCancel(context.Background())
 	s.shareUploadSlots = make(chan struct{}, 4)
 	s.shareLimiter = newLoginLimiter(10, 10*time.Minute, s.now)
@@ -561,6 +570,8 @@ func (s *Server) Close() error {
 	if s.readBrowserSession != nil {
 		_ = s.readBrowserSession.Close()
 	}
+	_ = s.commandSpoolByID.Close()
+	_ = s.commandSpoolByKey.Close()
 	return s.store.Close()
 }
 
@@ -598,7 +609,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer releaseAgentRequest()
 	} else if r.URL.Path != "/api/v1/health" {
 		kind := managementKind(r.Method, operation.Name)
-		if message := s.managementAdmission.acquire(r.Context(), kind, r.Body == nil || r.Body == http.NoBody); message != "" {
+		if message := s.managementAdmission.acquire(r, kind); message != "" {
 			s.managementAdmission.reject(w, r, kind, message)
 			return
 		}

@@ -2,6 +2,8 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const { signIn, sleep, startCore } = require('./core-fixture.cjs')
 const protocolAgent = require('./protocol-agent.cjs')
+const commandSlots = 720
+const submissionSlots = 576
 
 function waitForWelcome(socket, agent) {
   return new Promise((resolve, reject) => {
@@ -44,7 +46,7 @@ function nextHostRequest({ socket }) {
     const timer = setTimeout(() => {
       socket.removeEventListener('message', incoming)
       reject(new Error('Agent command observation did not arrive'))
-    }, 5000)
+    }, 12000)
     function incoming(event) {
       const message = JSON.parse(event.data)
       if (message.type !== 'host_request') return
@@ -57,21 +59,21 @@ function nextHostRequest({ socket }) {
 }
 
 async function checkCommandResultAdmission(session, sockets) {
-  const jobId = 'fixture-admission-result'
+  const jobId = 'e'.repeat(64)
   const read = channel => session.call('commands.get', { parameters: { nodeId: channel.agent.nodeId, jobId } })
   const reply = (channel, request, job = { id: jobId, status: 'succeeded', exitCode: 0, output: 'ready\n' }) => channel.socket.send(JSON.stringify({ version: 1, type: 'host_response',
     generation: channel.generation, requestId: request.requestId, payload: { status: 200, job } }))
-  const held = sockets.slice(0, 240)
+  const held = sockets.slice(0, commandSlots)
   const incoming = Promise.all(held.map(nextHostRequest))
   const responses = Promise.all(held.map(read))
   responses.catch(() => {})
   const frames = await incoming
   assert.ok(frames.every(frame => frame.payload.action === 'commands.get'))
-  const expired = await read(sockets[240])
+  const expired = await read(sockets[commandSlots])
   assert.equal(expired.status(), 503)
   assert.equal(expired.headers()['retry-after'], '1')
 
-  const cancelChannel = sockets[242], parameters = { nodeId: cancelChannel.agent.nodeId, jobId }
+  const cancelChannel = sockets[commandSlots + 2], parameters = { nodeId: cancelChannel.agent.nodeId, jobId }
   const cancelForwarded = nextHostRequest(cancelChannel)
   const cancelPending = session.call('commands.cancel', { parameters })
   cancelPending.catch(() => {})
@@ -89,7 +91,7 @@ async function checkCommandResultAdmission(session, sockets) {
   assert.equal(canceled.status(), 200, await canceled.text())
   assert.equal((await canceled.json()).job.status, 'cancelled')
 
-  const waiting = sockets[241], forwarded = nextHostRequest(waiting), admitted = read(waiting)
+  const waiting = sockets[commandSlots + 1], forwarded = nextHostRequest(waiting), admitted = read(waiting)
   forwarded.catch(() => {})
   admitted.catch(() => {})
   await sleep(20)
@@ -102,6 +104,34 @@ async function checkCommandResultAdmission(session, sockets) {
   assert.ok((await responses).every(response => response.status() === 200))
   return { heldResultReads: held.length, resultTimeoutHttp: expired.status(), waitingResultHttp: result.status(),
     nodeInventoryHttp: whileSaturated.status(), anonymousCancellationHttp: anonymous.status, reservedCancellationHttp: canceled.status() }
+}
+
+async function checkCommandSubmissionAdmission(session, sockets) {
+  const submit = ({ agent }, index) => session.call('commands.submit', { parameters: { nodeId: agent.nodeId },
+    headers: { 'Idempotency-Key': `admission-${index}` }, data: { script: "printf 'ready\\n'", timeoutSeconds: 10, confirm: true } })
+  const reply = ({ socket, generation }, { requestId }) => socket.send(JSON.stringify({ version: 1,
+    type: 'host_response', generation, requestId, payload: { status: 202, job: { id: 'f'.repeat(64), status: 'running' } } }))
+  const held = sockets.slice(0, submissionSlots)
+  const incoming = Promise.all(held.map(nextHostRequest))
+  const responses = Promise.all(held.map(submit))
+  responses.catch(() => {})
+  const frames = await incoming
+  assert.ok(frames.every(frame => frame.payload.action === 'commands.queue-submit'))
+  const expired = await submit(sockets[submissionSlots], submissionSlots)
+  assert.equal(expired.status(), 503, await expired.text())
+  assert.equal(expired.headers()['retry-after'], '1')
+
+  const waiting = sockets[submissionSlots + 1], forwarded = nextHostRequest(waiting), admitted = submit(waiting, submissionSlots + 1)
+  forwarded.catch(() => {})
+  admitted.catch(() => {})
+  await sleep(15)
+  reply(held[0], frames[0])
+  reply(waiting, await forwarded)
+  const result = await admitted
+  assert.equal(result.status(), 202, await result.text())
+  for (let index = 1; index < held.length; index++) reply(held[index], frames[index])
+  assert.ok((await responses).every(response => response.status() === 202))
+  return { heldSubmissions: held.length, submissionTimeoutHttp: expired.status(), waitingSubmissionHttp: result.status() }
 }
 
 module.exports = async function agentAdmission() {
@@ -119,7 +149,7 @@ module.exports = async function agentAdmission() {
   }, 5000)
   try {
     session = await signIn(core.base, core.credentials())
-    await inBatches(258, async index => {
+    await inBatches(commandSlots + 18, async index => {
       const agent = await protocolAgent({ session, displayName: `Admission WebSocket ${index}`,
         capabilities: ['agent.heartbeat.v1', 'agent.os-permissions.v1', 'agent.metrics.v2', 'agent.host.v1'] })
       agents.push(agent)
@@ -143,7 +173,7 @@ module.exports = async function agentAdmission() {
     assert.ok(sockets.every(({ socket }) => socket.readyState === WebSocket.OPEN))
     const listing = await session.call('nodes.list')
     assert.equal(listing.status(), 200, await listing.text())
-    assert.equal((await listing.json()).nodes.length, 330)
+    assert.equal((await listing.json()).nodes.length, sockets.length + polls.length)
     await inBatches(polls.length, async index => {
       const { agent, answer } = polls[index]
       const sent = await agent.post({ type: 'heartbeat', sequence: 1, payload: { capabilities: agent.capabilities } })
@@ -152,10 +182,10 @@ module.exports = async function agentAdmission() {
       assert.equal(ack?.type, 'heartbeat_ack')
       assert.equal(ack.sequence, 1)
     })
-    const result = await checkCommandResultAdmission(session, sockets)
+    const result = { ...await checkCommandResultAdmission(session, sockets), ...await checkCommandSubmissionAdmission(session, sockets) }
     const evidence = process.env.NODEDANCE_AGENT_ADMISSION_EVIDENCE
     if (evidence) fs.writeFileSync(evidence, JSON.stringify(result, null, 2) + '\n')
-    console.log('agent-admission-regressions passed (Agent channels, command observations and cancellation at capacity).')
+    console.log('agent-admission-regressions passed (Agent channels, command submissions, results and cancellation at capacity).')
   } finally {
     clearInterval(heartbeat)
     for (const { socket } of sockets) socket.close()

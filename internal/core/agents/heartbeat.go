@@ -12,7 +12,7 @@ import (
 
 const (
 	maxHeartbeatBatch  = 32
-	heartbeatBatchWait = 5 * time.Millisecond
+	heartbeatBatchWait = 20 * time.Millisecond
 	heartbeatUpdateSQL = `UPDATE nodes SET heartbeat_sequence=?, last_seen_at=?, updated_at=?, capabilities_json=COALESCE(?,capabilities_json)
 		WHERE id=? AND connection_generation=? AND status='online' AND heartbeat_sequence<? AND last_seen_at>?`
 )

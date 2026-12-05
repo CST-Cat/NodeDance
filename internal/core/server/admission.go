@@ -2,7 +2,6 @@ package server
 
 import (
 	"container/list"
-	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -14,6 +13,7 @@ const maxConcurrentAgentRequests = 64
 const maxConcurrentAgentChannels = 1024
 const httpAgentChannelPath = "/api/v1/agents/channel"
 const commandResultWait = 75 * time.Millisecond
+const commandSubmissionWait = 125 * time.Millisecond
 
 type managementRequestKind uint8
 
@@ -24,7 +24,7 @@ const (
 	commandSubmission
 )
 
-type commandResultWaiter struct {
+type commandWaiter struct {
 	ready    chan struct{}
 	admitted bool
 }
@@ -37,7 +37,7 @@ type managementAdmission struct {
 	limit           int
 	commandLimit    int
 	submissionLimit int
-	resultQueue     list.List
+	waiting         [2]list.List
 	drains          chan struct{}
 }
 
@@ -56,13 +56,13 @@ func managementKind(method, operation string) managementRequestKind {
 		return commandSubmission
 	}
 	switch operation {
-	case "commands.get", "commands.queue-get", "commands.batch-status":
+	case "commands.get", "commands.batch-status":
 		return commandResult
 	}
 	return commandObservation
 }
 
-func (a *managementAdmission) acquire(ctx context.Context, kind managementRequestKind, bodyless bool) string {
+func (a *managementAdmission) acquire(r *http.Request, kind managementRequestKind) string {
 	a.mu.Lock()
 	message := a.unavailable(kind)
 	if message == "" {
@@ -70,26 +70,38 @@ func (a *managementAdmission) acquire(ctx context.Context, kind managementReques
 		a.mu.Unlock()
 		return ""
 	}
-	if kind != commandResult || !bodyless || a.resultQueue.Len() >= max(1, a.limit/4) {
+	var wait time.Duration
+	switch {
+	case kind == commandResult && (r.Body == nil || r.Body == http.NoBody):
+		wait = commandResultWait
+	case kind == commandSubmission:
+		wait = commandSubmissionWait
+	}
+	if wait == 0 {
 		a.mu.Unlock()
 		return message
 	}
-	waiter := &commandResultWaiter{ready: make(chan struct{})}
-	position := a.resultQueue.PushBack(waiter)
+	queue := &a.waiting[kind-commandResult]
+	if queue.Len() >= max(1, a.limit/4) {
+		a.mu.Unlock()
+		return message
+	}
+	waiter := &commandWaiter{ready: make(chan struct{})}
+	position := queue.PushBack(waiter)
 	a.mu.Unlock()
 
-	timer := time.NewTimer(commandResultWait)
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case <-waiter.ready:
 		return ""
-	case <-ctx.Done():
+	case <-r.Context().Done():
 	case <-timer.C:
 	}
 	a.mu.Lock()
 	admitted := waiter.admitted
 	if !admitted {
-		a.resultQueue.Remove(position)
+		queue.Remove(position)
 	}
 	a.mu.Unlock()
 	if admitted {
@@ -129,11 +141,15 @@ func (a *managementAdmission) release(kind managementRequestKind) {
 	if kind == commandSubmission {
 		a.submissions--
 	}
-	if first := a.resultQueue.Front(); first != nil && a.unavailable(commandResult) == "" {
-		waiter := a.resultQueue.Remove(first).(*commandResultWaiter)
-		a.start(commandResult)
-		waiter.admitted = true
-		close(waiter.ready)
+	for next := commandResult; next <= commandSubmission; next++ {
+		queue := &a.waiting[next-commandResult]
+		if first := queue.Front(); first != nil && a.unavailable(next) == "" {
+			waiter := queue.Remove(first).(*commandWaiter)
+			a.start(next)
+			waiter.admitted = true
+			close(waiter.ready)
+			break
+		}
 	}
 	a.mu.Unlock()
 }
@@ -147,7 +163,7 @@ func (a *managementAdmission) reject(w http.ResponseWriter, r *http.Request, kin
 }
 
 func (a *managementAdmission) drainRejectedBody(w http.ResponseWriter, r *http.Request, kind managementRequestKind) bool {
-	if kind != commandSubmission || r.ContentLength <= 0 || r.ContentLength > 2048 || r.Close || r.Header.Get("Expect") != "" {
+	if kind != commandSubmission || !smallCommandBody(r) {
 		return false
 	}
 	select {
@@ -161,6 +177,10 @@ func (a *managementAdmission) drainRejectedBody(w http.ResponseWriter, r *http.R
 	}
 	_, err := io.CopyN(io.Discard, r.Body, r.ContentLength)
 	return err == nil
+}
+
+func smallCommandBody(r *http.Request) bool {
+	return r.ContentLength > 0 && r.ContentLength <= 2048 && !r.Close && r.Header.Get("Expect") == ""
 }
 
 func isAgentChannelPath(path string) bool {

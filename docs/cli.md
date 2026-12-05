@@ -227,7 +227,7 @@ The background upload (`appearance.upload-background`) accepts wallpaper-sized i
 
 ## Agent monitoring and fleet operations
 
-The connected Core now exposes `agents.settings/configure/diagnostics`, `commands.submit/list/get/cancel/cleanup`, `commands.batch/batches/batch-status/batch-cancel`, `probes.batch/quality`, `metrics.catalog`, `nodes.asset/save-asset` and `agents.create-grant/grants/revoke-grant`. They appear automatically in the CLI catalog, TUI operation browser and Web operation console. Use `nodedance describe OPERATION` for the current request schema. Root scripts require `confirm:true` and an idempotency key; accepted commands must be polled to completion. Reuse the same key after an uncertain response to avoid repeating execution. The Web Host management screen adds forms for the same operations.
+The connected Core exposes `agents.settings/configure/diagnostics`, `commands.submit/list/get/cancel/cleanup`, `commands.batch/batches/batch-status/batch-cancel`, `probes.batch/quality`, `metrics.catalog`, `nodes.asset/save-asset` and `agents.create-grant/grants/revoke-grant`. The CLI catalog, TUI operation browser and Web operation console discover these operations. Use `nodedance describe OPERATION` for the current request schema. Root scripts require `confirm:true` and an idempotency key. `commands.submit` accepts `allowOffline:true` with `ttlSeconds` for delivery after reconnect. Use `commands.get` for completion and reuse the original key after an uncertain response.
 
 See [Agent capabilities](agent-capabilities.md) for runnable examples, shared registration, ICMP quality, billing traffic, GPU requirements and root state protections.
 

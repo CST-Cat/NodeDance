@@ -12,6 +12,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -20,8 +21,8 @@ import (
 )
 
 const (
-	queuePerNode        = 32
-	queueGlobal         = 256
+	queuePerNode        = 128
+	queueGlobal         = 2048
 	queueHistory        = 5000
 	queueMaxAttempts    = 4
 	queueResultWindow   = 24 * time.Hour
@@ -33,7 +34,9 @@ const (
 	queueInFlight       = "('dispatching','received','running')"
 	queueActiveStatuses = "('queued','dispatching','received','running')"
 	queueExpiredHistory = "due_at=0 AND updated_at<?"
-	queuedViewColumns   = `node_id,job_id,status,attempts,created_at,updated_at,expires_at,reason,result_json,ack_at`
+	queuedViewColumns   = `node_id,job_id,status,attempts,created_at,updated_at,expires_at,reason,result_json,ack_at,request_hash`
+	queuedViewByID      = `SELECT ` + queuedViewColumns + ` FROM queued_host_commands WHERE node_id=? AND job_id=?`
+	queuedViewByKey     = `SELECT ` + queuedViewColumns + ` FROM queued_host_commands WHERE node_id=? AND key_hash=?`
 )
 
 var (
@@ -43,24 +46,20 @@ var (
 	errQueueDispatched = errors.New("command can only be cancelled in the durable queue before dispatch")
 )
 
-func (s *Server) handleQueuedCommands(w http.ResponseWriter, r *http.Request, current *session, nodeID string, suffix []string) {
-	if !validUUID(nodeID) || len(suffix) > 1 {
-		http.NotFound(w, r)
-		return
-	}
-	ctx := r.Context()
+func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current *session, nodeID string, suffix []string) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
 	if len(suffix) == 0 {
 		switch r.Method {
 		case http.MethodGet:
-			items, err := s.listQueuedCommands(ctx, nodeID)
-			writeQueueResponse(w, r, http.StatusOK, map[string]any{"commands": items}, err)
+			s.handleCommandList(w, r, ctx, nodeID)
 		case http.MethodPost:
 			key := r.Header.Get("Idempotency-Key")
 			if len(key) < 8 || len(key) > 128 {
 				http.Error(w, "Idempotency-Key required", http.StatusBadRequest)
 				return
 			}
-			var spec protocol.QueuedCommandSpec
+			var spec protocol.CommandSubmission
 			if !decodeJSON(w, r, &spec) {
 				return
 			}
@@ -68,12 +67,35 @@ func (s *Server) handleQueuedCommands(w http.ResponseWriter, r *http.Request, cu
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if !spec.AllowOffline || spec.TTLSeconds < 1 || spec.TTLSeconds > protocol.CommandQueueMaxTTLSeconds {
-				http.Error(w, "queued command requires explicit offline consent and TTL 1..86400 seconds", http.StatusBadRequest)
+			if spec.TTLSeconds < 0 || spec.TTLSeconds > protocol.CommandQueueMaxTTLSeconds || spec.AllowOffline && spec.TTLSeconds == 0 {
+				http.Error(w, "offline delivery requires TTL 1..86400 seconds", http.StatusBadRequest)
 				return
 			}
-			item, err := s.enqueueHostCommand(ctx, nodeID, key, spec, s.queuedAudit(r, current, "commands.enqueue", nodeID))
-			writeQueueResponse(w, r, http.StatusAccepted, item, err)
+			event := s.queuedAudit(r, current, "commands.submit", nodeID)
+			if spec.AllowOffline {
+				item, err := s.enqueueHostCommand(ctx, nodeID, key, spec, event)
+				writeQueueResponse(w, r, http.StatusAccepted, item, err)
+				return
+			}
+			stored, err := scanQueuedCommand(s.commandSpoolByKey.QueryRowContext(ctx, nodeID, hashText(key)))
+			if !errors.Is(err, sql.ErrNoRows) {
+				if err == nil && stored.RequestHash != protocol.CommandDigest(spec.CommandSpec) {
+					err = errQueueConflict
+				}
+				writeQueueResponse(w, r, http.StatusAccepted, stored, err)
+				return
+			}
+			if err := s.commandAudit.Record(ctx, event); err != nil {
+				http.Error(w, "cannot record host request", http.StatusInternalServerError)
+				return
+			}
+			ttl := spec.TTLSeconds
+			if ttl == 0 {
+				ttl = 120
+			}
+			deadline := s.now().UTC().Add(time.Duration(ttl) * time.Second)
+			result, err := s.agentHost(ctx, nodeID, commandSubmissionRequest(&spec.CommandSpec, key, protocol.CommandDigest(spec.CommandSpec), deadline))
+			writeHostCommandResponse(w, result, err)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -84,27 +106,118 @@ func (s *Server) handleQueuedCommands(w http.ResponseWriter, r *http.Request, cu
 		http.Error(w, "invalid command job ID", http.StatusBadRequest)
 		return
 	}
-	switch r.Method {
-	case http.MethodGet:
-		item, err := readQueuedCommand(ctx, s.store.Reader(), nodeID, id)
-		writeQueueResponse(w, r, http.StatusOK, item, err)
-	case http.MethodDelete:
-		item, err := s.cancelQueuedCommand(ctx, nodeID, id, s.queuedAudit(r, current, "commands.queue-cancel", nodeID))
-		writeQueueResponse(w, r, http.StatusOK, item, err)
-	default:
+	if r.Method != http.MethodGet && r.Method != http.MethodDelete {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
+	stored, err := scanQueuedCommand(s.commandSpoolByID.QueryRowContext(ctx, nodeID, id))
+	if !errors.Is(err, sql.ErrNoRows) {
+		if err != nil || r.Method == http.MethodGet || stored.Status != "dispatching" && stored.Status != "received" && stored.Status != "running" {
+			if err == nil && r.Method == http.MethodDelete && stored.Status == "queued" {
+				stored, err = s.cancelQueuedCommand(ctx, nodeID, id, s.queuedAudit(r, current, "commands.cancel", nodeID))
+			}
+			writeQueueResponse(w, r, http.StatusOK, stored, err)
+			return
+		}
+		if stored.Status == "dispatching" {
+			writeQueueResponse(w, r, http.StatusConflict, stored, errQueueDispatched)
+			return
+		}
+	}
+	action := "commands.get"
+	if r.Method == http.MethodDelete {
+		action = "commands.cancel"
+		if err := audit.Record(ctx, s.store.DB, s.queuedAudit(r, current, action, nodeID)); err != nil {
+			http.Error(w, "cannot record host request", http.StatusInternalServerError)
+			return
+		}
+	}
+	result, err := s.agentHost(ctx, nodeID, protocol.HostRequest{Action: action, JobID: id})
+	writeHostCommandResponse(w, result, err)
 }
 
-func writeQueueResponse(w http.ResponseWriter, r *http.Request, status int, value any, err error) {
+func commandSubmissionRequest(command *protocol.CommandSpec, key, digest string, expires time.Time) protocol.HostRequest {
+	return protocol.HostRequest{Action: "commands.queue-submit", Command: command, IdempotencyKey: key, RequestHash: digest, ExpiresAt: &expires}
+}
+
+func writeHostCommandResponse(w http.ResponseWriter, response protocol.HostResponse, err error) {
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if response.Error != "" {
+		if response.Status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
+		http.Error(w, response.Error, response.Status)
+		return
+	}
+	writeJSON(w, response.Status, response)
+}
+
+func viewQueuedCommand(q protocol.QueuedCommandJob) protocol.CommandJob {
+	view := protocol.CommandJob{ID: q.ID, StartedAt: q.CreatedAt}
+	if q.Result != nil {
+		view = *q.Result
+		if view.Status != q.Status {
+			view.AgentStatus = view.Status
+		}
+	}
+	view.Status, view.Attempts, view.ExpiresAt = q.Status, q.Attempts, &q.ExpiresAt
+	view.ResultAcknowledgedAt = q.ResultAcknowledgedAt
+	if q.Reason != "" && view.Error == "" {
+		view.Error = q.Reason
+	}
+	if view.FinishedAt == nil {
+		switch q.Status {
+		case "succeeded", "failed", "timed_out", "expired", "cancelled", "unknown":
+			view.FinishedAt = &q.UpdatedAt
+		}
+	}
+	view.RequestHash = q.RequestHash
+	return view
+}
+
+func (s *Server) handleCommandList(w http.ResponseWriter, r *http.Request, ctx context.Context, nodeID string) {
+	stored, err := s.listQueuedCommands(ctx, nodeID)
+	if err != nil {
+		writeQueueResponse(w, r, http.StatusOK, protocol.QueuedCommandJob{}, err)
+		return
+	}
+	result := protocol.HostResponse{Status: http.StatusOK}
+	seen := make(map[string]struct{}, len(stored))
+	for _, item := range stored {
+		seen[item.ID] = struct{}{}
+		result.Jobs = append(result.Jobs, viewQueuedCommand(item))
+	}
+	if s.agentConnectionForNode(nodeID) != nil {
+		live, err := s.agentHost(ctx, nodeID, protocol.HostRequest{Action: "commands.list"})
+		if len(stored) == 0 && (err != nil || live.Error != "") {
+			writeHostCommandResponse(w, live, err)
+			return
+		}
+		for _, item := range live.Jobs {
+			if _, stored := seen[item.ID]; !stored {
+				result.Jobs = append(result.Jobs, item)
+			}
+		}
+	}
+	slices.SortFunc(result.Jobs, func(left, right protocol.CommandJob) int { return right.StartedAt.Compare(left.StartedAt) })
+	result.Jobs = result.Jobs[:min(len(result.Jobs), 100)]
+	writeJSON(w, http.StatusOK, result)
+}
+
+func writeQueueResponse(w http.ResponseWriter, r *http.Request, status int, item protocol.QueuedCommandJob, err error) {
 	switch {
 	case err == nil:
-		writeJSON(w, status, value)
+		job := viewQueuedCommand(item)
+		writeJSON(w, status, protocol.HostResponse{Status: status, Job: &job})
 	case errors.Is(err, sql.ErrNoRows):
 		http.NotFound(w, r)
 	case errors.Is(err, errQueueIdentity), errors.Is(err, errQueueConflict), errors.Is(err, errQueueDispatched):
 		http.Error(w, err.Error(), http.StatusConflict)
 	case errors.Is(err, errQueueLimit):
+		w.Header().Set("Retry-After", "1")
 		http.Error(w, err.Error(), http.StatusTooManyRequests)
 	default:
 		http.Error(w, "durable command state unavailable", http.StatusInternalServerError)
@@ -139,7 +252,7 @@ func scanQueuedCommand(row queuedRow) (protocol.QueuedCommandJob, error) {
 	var item protocol.QueuedCommandJob
 	var created, updated, expires, ack int64
 	var result string
-	if err := row.Scan(&item.NodeID, &item.ID, &item.Status, &item.Attempts, &created, &updated, &expires, &item.Reason, &result, &ack); err != nil {
+	if err := row.Scan(&item.NodeID, &item.ID, &item.Status, &item.Attempts, &created, &updated, &expires, &item.Reason, &result, &ack, &item.RequestHash); err != nil {
 		return protocol.QueuedCommandJob{}, err
 	}
 	item.CreatedAt, item.UpdatedAt, item.ExpiresAt = unixNano(created), unixNano(updated), unixNano(expires)
@@ -167,7 +280,7 @@ func validSHA256(value string) bool {
 }
 
 func readQueuedCommand(ctx context.Context, db queuedCommandReader, nodeID, id string) (protocol.QueuedCommandJob, error) {
-	return scanQueuedCommand(db.QueryRowContext(ctx, `SELECT `+queuedViewColumns+` FROM queued_host_commands WHERE node_id=? AND job_id=?`, nodeID, id))
+	return scanQueuedCommand(db.QueryRowContext(ctx, queuedViewByID, nodeID, id))
 }
 
 func (s *Server) listQueuedCommands(ctx context.Context, nodeID string) ([]protocol.QueuedCommandJob, error) {
@@ -175,7 +288,7 @@ func (s *Server) listQueuedCommands(ctx context.Context, nodeID string) ([]proto
 	if err := s.store.Reader().QueryRowContext(ctx, `SELECT 1 FROM nodes WHERE id=?`, nodeID).Scan(&nodeExists); err != nil {
 		return nil, err
 	}
-	columns := `node_id,job_id,status,attempts,created_at,updated_at,expires_at,reason,'',ack_at`
+	columns := `node_id,job_id,status,attempts,created_at,updated_at,expires_at,reason,'',ack_at,request_hash`
 	rows, err := s.store.Reader().QueryContext(ctx, `SELECT `+columns+` FROM queued_host_commands WHERE node_id=? ORDER BY created_at DESC,job_id LIMIT 100`, nodeID)
 	if err != nil {
 		return nil, err
@@ -192,7 +305,7 @@ func (s *Server) listQueuedCommands(ctx context.Context, nodeID string) ([]proto
 	return out, rows.Err()
 }
 
-func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spec protocol.QueuedCommandSpec, event audit.Event) (protocol.QueuedCommandJob, error) {
+func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spec protocol.CommandSubmission, event audit.Event) (protocol.QueuedCommandJob, error) {
 	var empty protocol.QueuedCommandJob
 	digest := protocol.CommandDigest(spec.CommandSpec)
 	keyHash := hashText(key)
@@ -247,12 +360,7 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 			return empty, errQueueLimit
 		}
 	}
-	seed, err := newContainerStreamRequestID()
-	if err != nil {
-		return empty, err
-	}
-	agentKey := hex.EncodeToString(s.queueKey("agent-key", nodeID+"/"+seed))
-	id = protocol.CommandJobID(agentKey)
+	id = protocol.CommandJobID(key)
 	aead, err := s.queueCipher()
 	if err != nil {
 		return empty, err
@@ -263,7 +371,7 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 	}
 	ciphertext := aead.Seal(nil, nil, payload, []byte(nodeID+id))
 	expires := now.Add(time.Duration(spec.TTLSeconds) * time.Second)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_host_commands(node_id,job_id,agent_id,actor_id,key_hash,agent_key,request_hash,command_blob,ttl_seconds,status,created_at,expires_at,updated_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`, nodeID, id, agentID, event.ActorID.Int64, keyHash, agentKey, digest, ciphertext, spec.TTLSeconds, now.UnixNano(), expires.UnixNano(), now.UnixNano(), now.UnixNano()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_host_commands(node_id,job_id,agent_id,actor_id,key_hash,agent_key,request_hash,command_blob,ttl_seconds,status,created_at,expires_at,updated_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`, nodeID, id, agentID, event.ActorID.Int64, keyHash, key, digest, ciphertext, spec.TTLSeconds, now.UnixNano(), expires.UnixNano(), now.UnixNano(), now.UnixNano()); err != nil {
 		return empty, err
 	}
 	if err := audit.Record(ctx, tx, event); err != nil {
@@ -273,7 +381,7 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 		return empty, err
 	}
 	s.wakeCommandQueue()
-	return protocol.QueuedCommandJob{NodeID: nodeID, ID: id, Status: "queued", CreatedAt: now, UpdatedAt: now, ExpiresAt: expires}, nil
+	return protocol.QueuedCommandJob{NodeID: nodeID, ID: id, Status: "queued", RequestHash: digest, CreatedAt: now, UpdatedAt: now, ExpiresAt: expires}, nil
 }
 
 func (s *Server) cancelQueuedCommand(ctx context.Context, nodeID, id string, event audit.Event) (protocol.QueuedCommandJob, error) {
@@ -384,7 +492,7 @@ func (s *Server) runQueuedCommands() {
 	var active sync.WaitGroup
 	defer active.Wait()
 	tracked := map[string]bool{}
-	done := make(chan string, 16)
+	done := make(chan string, 64)
 	for {
 		select {
 		case <-ctx.Done():
@@ -537,10 +645,12 @@ func (s *Server) dispatchQueuedCommand(ctx context.Context, job dueCommand, c *a
 	if requestCtx.Err() != nil {
 		return s.queueDefiniteRetry(ctx, job)
 	}
-	req := protocol.HostRequest{Action: "commands.queue-submit", Command: &command, IdempotencyKey: job.key, RequestHash: job.digest, ExpiresAt: &deadline}
+	req := commandSubmissionRequest(&command, job.key, job.digest, expires)
 	response, sent, err := s.sendAgentHost(requestCtx, c, req)
 	if !sent || err == nil && response.Status == http.StatusTooManyRequests {
-		return s.queueDefiniteRetry(ctx, job)
+		now := s.now().UTC().UnixNano()
+		_, err := s.store.DB.ExecContext(ctx, `UPDATE queued_host_commands SET status='queued',attempts=attempts-1,reason='waiting_for_agent_capacity',updated_at=?,due_at=? WHERE node_id=? AND job_id=? AND status='dispatching'`, now, min(now+int64(500*time.Millisecond), job.expires), job.node, job.id)
+		return err
 	}
 	if err != nil {
 		return nil

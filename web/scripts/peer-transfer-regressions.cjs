@@ -23,16 +23,15 @@ async function exerciseManagementDuringRelay(session,viewer,source,target){
  const command=async(durable)=>{
   const output=durable?'relay-durable':'relay-immediate'
   const data={script:`printf '%s\\n' ${output}`,timeoutSeconds:10,confirm:true,...(durable?{allowOffline:true,ttlSeconds:60}:{})}
-  const submitted=await call(session,durable?'commands.enqueue':'commands.submit',{
+  const submitted=await call(session,'commands.submit',{
    parameters:targetParameters,headers:{'Idempotency-Key':crypto.randomUUID()},data},202)
-  const jobId=durable?submitted.id:submitted.job.id
+  const jobId=submitted.job.id
   return eventually(async()=>{
-   const result=await call(session,durable?'commands.queue-get':'commands.get',{parameters:{...targetParameters,jobId}},200)
-   const job=durable?result:result.job
+   const result=await call(session,'commands.get',{parameters:{...targetParameters,jobId}},200)
+   const job=result.job
    if(job.status!=='succeeded'||(durable&&!job.resultAcknowledgedAt))return null
-   const execution=durable?job.result:job
-   assert.equal(execution.exitCode,0)
-   assert.equal(execution.output,output+'\n')
+   assert.equal(job.exitCode,0)
+   assert.equal(job.output,output+'\n')
    return {status:job.status,acknowledged:durable?Boolean(job.resultAcknowledgedAt):undefined}
   },`${output} did not finish during the throttled relay`,100,40)
  }

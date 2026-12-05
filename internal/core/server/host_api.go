@@ -23,6 +23,24 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	if c == nil || !c.capabilityEnabled(protocol.CapabilityHost) || c.ctx.Err() != nil {
 		return protocol.HostResponse{}, false, errors.New("Agent host control unavailable")
 	}
+	if req.Action == "commands.queue-submit" {
+		select {
+		case c.hostSubmissions <- struct{}{}:
+			defer func() { <-c.hostSubmissions }()
+		case <-ctx.Done():
+			return protocol.HostResponse{}, false, ctx.Err()
+		case <-c.ctx.Done():
+			return protocol.HostResponse{}, false, c.ctx.Err()
+		}
+	}
+	select {
+	case c.hostSlots <- struct{}{}:
+		defer func() { <-c.hostSlots }()
+	case <-ctx.Done():
+		return protocol.HostResponse{}, false, ctx.Err()
+	case <-c.ctx.Done():
+		return protocol.HostResponse{}, false, c.ctx.Err()
+	}
 	id, err := newContainerStreamRequestID()
 	if err != nil {
 		return protocol.HostResponse{}, false, err
@@ -32,16 +50,19 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	if c.hostWaiters == nil {
 		c.hostWaiters = map[string]chan protocol.HostResponse{}
 	}
-	if len(c.hostWaiters) >= 16 {
-		c.hostMu.Unlock()
-		return protocol.HostResponse{}, false, errors.New("host request limit reached")
-	}
 	c.hostWaiters[id] = waiter
 	c.hostMu.Unlock()
 	defer func() { c.hostMu.Lock(); delete(c.hostWaiters, id); c.hostMu.Unlock() }()
 	data, _ := json.Marshal(req)
-	if !s.enqueueContainerStream(c, protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeHostRequest, Generation: c.generation, RequestID: id, Payload: data}) {
-		return protocol.HostResponse{}, false, errors.New("Agent channel busy")
+	if err := ctx.Err(); err != nil {
+		return protocol.HostResponse{}, false, err
+	}
+	select {
+	case c.commands <- protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeHostRequest, Generation: c.generation, RequestID: id, Payload: data}:
+	case <-ctx.Done():
+		return protocol.HostResponse{}, false, ctx.Err()
+	case <-c.ctx.Done():
+		return protocol.HostResponse{}, false, c.ctx.Err()
 	}
 	select {
 	case response := <-waiter:
@@ -75,10 +96,6 @@ func (s *Server) handleHostAPI(w http.ResponseWriter, r *http.Request, current *
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"), "/")
 	if !strings.HasPrefix(r.URL.Path, "/api/v1/nodes/") || len(parts) < 2 || (parts[1] != "agent-settings" && parts[1] != "diagnostics" && parts[1] != "commands") {
 		return false
-	}
-	if parts[1] == "commands" && len(parts) >= 3 && parts[2] == "queue" {
-		s.handleQueuedCommands(w, r, current, parts[0], parts[3:])
-		return true
 	}
 	if !validUUID(parts[0]) || len(parts) > 3 {
 		http.NotFound(w, r)
@@ -115,52 +132,16 @@ func (s *Server) handleHostAPI(w http.ResponseWriter, r *http.Request, current *
 		}
 		req.Action = "diagnostics"
 	case "commands":
-		if len(parts) == 2 {
-			if r.Method == "GET" {
-				req.Action = "commands.list"
-			} else if r.Method == "POST" {
-				req.Action = "commands.submit"
-				var c protocol.CommandSpec
-				if !decodeJSON(w, r, &c) {
-					return true
-				}
-				if err := protocol.ValidateCommand(c); err != nil {
-					http.Error(w, err.Error(), 400)
-					return true
-				}
-				req.Command = &c
-				req.IdempotencyKey = r.Header.Get("Idempotency-Key")
-				if len(req.IdempotencyKey) < 8 || len(req.IdempotencyKey) > 128 {
-					http.Error(w, "Idempotency-Key required", 400)
-					return true
-				}
-			} else {
-				http.Error(w, "method not allowed", 405)
-				return true
-			}
-		} else if parts[2] == "cleanup" && r.Method == "POST" {
+		if len(parts) == 3 && parts[2] == "cleanup" && r.Method == http.MethodPost {
 			req.Action = "commands.cleanup"
 		} else {
-			req.JobID = parts[2]
-			if r.Method == "GET" {
-				req.Action = "commands.get"
-			} else if r.Method == "DELETE" {
-				req.Action = "commands.cancel"
-			} else {
-				http.Error(w, "method not allowed", 405)
-				return true
-			}
+			s.handleCommands(w, r, current, parts[0], parts[2:])
+			return true
 		}
 	}
 	if r.Method != "GET" {
 		event := audit.Event{OccurredAt: s.now(), Action: req.Action, Outcome: "accepted", ActorID: requestActor(r), Target: audit.Target{Kind: audit.TargetNode, ID: parts[0]}, RemoteAddr: current.RemoteAddr}
-		var err error
-		if req.Action == "commands.submit" {
-			err = s.commandAudit.Record(r.Context(), event)
-		} else {
-			err = audit.Record(r.Context(), s.store.DB, event)
-		}
-		if err != nil {
+		if err := audit.Record(r.Context(), s.store.DB, event); err != nil {
 			http.Error(w, "cannot record host request", 500)
 			return true
 		}

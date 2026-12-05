@@ -284,10 +284,10 @@ type CommandSpec struct {
 	Confirm        bool   `json:"confirm"`
 }
 
-type QueuedCommandSpec struct {
+type CommandSubmission struct {
 	CommandSpec
-	AllowOffline bool `json:"allowOffline"`
-	TTLSeconds   int  `json:"ttlSeconds"`
+	AllowOffline bool `json:"allowOffline,omitempty"`
+	TTLSeconds   int  `json:"ttlSeconds,omitempty"`
 }
 
 type QueuedCommandJob struct {
@@ -301,6 +301,7 @@ type QueuedCommandJob struct {
 	Reason               string      `json:"reason,omitempty"`
 	Result               *CommandJob `json:"result,omitempty"`
 	ResultAcknowledgedAt *time.Time  `json:"resultAcknowledgedAt,omitempty"`
+	RequestHash          string      `json:"-"`
 }
 
 func CommandDigest(c CommandSpec) string {
@@ -317,17 +318,21 @@ func ValidateCommand(c CommandSpec) error {
 }
 
 type CommandJob struct {
-	ResultConfirmedAt *time.Time `json:"resultConfirmedAt,omitempty"`
-	Archived          bool       `json:"archived,omitempty"`
-	ID                string     `json:"id"`
-	Status            string     `json:"status"`
-	StartedAt         time.Time  `json:"startedAt"`
-	FinishedAt        *time.Time `json:"finishedAt,omitempty"`
-	ExitCode          *int       `json:"exitCode,omitempty"`
-	Output            string     `json:"output"`
-	Truncated         bool       `json:"truncated"`
-	Error             string     `json:"error,omitempty"`
-	RequestHash       string     `json:"requestHash"`
+	ResultConfirmedAt    *time.Time `json:"resultConfirmedAt,omitempty"`
+	ResultAcknowledgedAt *time.Time `json:"resultAcknowledgedAt,omitempty"`
+	ExpiresAt            *time.Time `json:"expiresAt,omitempty"`
+	Archived             bool       `json:"archived,omitempty"`
+	Attempts             int        `json:"attempts,omitempty"`
+	AgentStatus          string     `json:"agentStatus,omitempty"`
+	ID                   string     `json:"id"`
+	Status               string     `json:"status"`
+	StartedAt            time.Time  `json:"startedAt"`
+	FinishedAt           *time.Time `json:"finishedAt,omitempty"`
+	ExitCode             *int       `json:"exitCode,omitempty"`
+	Output               string     `json:"output"`
+	Truncated            bool       `json:"truncated"`
+	Error                string     `json:"error,omitempty"`
+	RequestHash          string     `json:"requestHash"`
 }
 type HostRequest struct {
 	Action         string         `json:"action"`

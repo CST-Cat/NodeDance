@@ -13,10 +13,10 @@ module.exports=async function hostCommands(){
   session=await open(administrator)
   agent=await rootAgent({session,displayName:'Host command fixture',files});await agent.start()
   const node={nodeId:agent.nodeId}
-  const submit=(script,{key=crypto.randomUUID(),timeoutSeconds=30,confirm=true,actor=session}={})=>actor.call('commands.submit',{parameters:node,headers:key===null?{}:{'Idempotency-Key':key},data:{script,timeoutSeconds,confirm}})
+  const submit=(script,{key=crypto.randomUUID(),timeoutSeconds=30,confirm=true,actor=session,ttlSeconds}={})=>actor.call('commands.submit',{parameters:node,headers:key===null?{}:{'Idempotency-Key':key},data:{script,timeoutSeconds,confirm,ttlSeconds}})
   const accepted=async(script,options)=>{const response=await submit(script,options);assert.equal(response.status(),202,await response.text());return (await response.json()).job}
   const read=async id=>{const response=await session.call('commands.get',{parameters:{...node,jobId:id}});assert.equal(response.status(),200,await response.text());return (await response.json()).job}
-  const settled=id=>eventually(async()=>{const job=await read(id);return job.status==='running'?null:job},`Command ${id} did not finish`,600,50)
+  const settled=id=>eventually(async()=>{const job=await read(id);return ['received','running'].includes(job.status)?null:job},`Command ${id} did not finish`,600,50)
   const listed=async()=>{const response=await session.call('commands.list',{parameters:node});assert.equal(response.status(),200,await response.text());return (await response.json()).jobs}
   const refused=async(label,response,status,text)=>{const body=await response.text();assert.equal(response.status(),status,`${label}: ${response.status()} ${body}`);if(text)assert.ok(body.includes(text),`${label}: ${body}`)}
   const gone=duration=>eventually(()=>alive(duration).length===0,`sleep ${duration} survived its command`,100,50)
@@ -40,16 +40,18 @@ module.exports=async function hostCommands(){
   assert.deepEqual(lines('no-audit'),[],'An audit failure must prevent dispatch')
 
   const pressureActor=await open(administrator),pressureKey=crypto.randomUUID()
+  const currentSession=(await(await pressureActor.call('sessions.list')).json()).sessions.find(item=>item.current)
+  sqlite(core.database,'UPDATE browser_sessions SET last_seen_at=? WHERE id=?',[String(BigInt(Date.now()-5000)*1000000n),currentSession.id])
   const unlock=await holdSQLiteWriter(core.database)
-  const pressure=Array.from({length:272},()=>submit(`echo run >> ${marker('pressure')}`,{actor:pressureActor,key:pressureKey}))
+  const pressure=Array.from({length:32},()=>submit(`echo run >> ${marker('pressure')}`,{actor:pressureActor,key:pressureKey}))
   try{
-   const rejected=await Promise.race(pressure)
-   await refused('Saturated command submissions',rejected,503,'Core command submission capacity reached')
-   assert.equal(rejected.headers()['retry-after'],'1')
-   const [observation,metrics]=await Promise.all([
+   await sleep(125)
+   const available=await Promise.race([Promise.all([
     pressureActor.call('commands.get',{parameters:{...node,jobId:finished.id}}),
     pressureActor.call('nodes.metrics',{parameters:node}),
-   ])
+   ]),sleep(1200).then(()=>null)])
+   assert.ok(available,'An in-flight session activity update must not block command results or metrics')
+   const [observation,metrics]=available
    assert.equal(observation.status(),200,await observation.text())
    assert.deepEqual((await observation.json()).job,finished,'Completed results stay readable while submissions are blocked')
    assert.equal(metrics.status(),200,await metrics.text())
@@ -58,6 +60,29 @@ module.exports=async function hostCommands(){
   assert.ok(acceptedPressure.length>0)
   assert.equal((await settled((await acceptedPressure[0].json()).job.id)).status,'succeeded')
   assert.deepEqual(lines('pressure'),['run'])
+
+  const gate=marker('worker-gate')
+  const occupied=await Promise.all(Array.from({length:4},()=>accepted(`while ! test -e '${gate}'; do sleep 0.05; done`)))
+  const pendingKey=crypto.randomUUID(),pendingScript=`echo run >> '${marker('pending-run')}'`
+  const pending=await accepted(pendingScript,{key:pendingKey})
+  const duplicate=await accepted(pendingScript,{key:pendingKey})
+  const pendingCancel=await accepted(`echo run >> '${marker('pending-cancel')}'`)
+  const backlog=await Promise.all(Array.from({length:62},()=>accepted(':')))
+  assert.ok(backlog.every(job=>job.status==='received'))
+  const overflow=await submit(`echo run >> '${marker('pending-overflow')}'`)
+  await refused('Agent execution queue capacity',overflow,429,'Agent command queue is full')
+  assert.equal(overflow.headers()['retry-after'],'1')
+  const removing=await session.call('commands.cancel',{parameters:{...node,jobId:pendingCancel.id}})
+  assert.equal(removing.status(),200);assert.equal((await removing.json()).job.status,'cancelled')
+  const pendingExpiry=await accepted(`echo run >> '${marker('pending-expiry')}'`,{ttlSeconds:1})
+  assert.equal(pending.status,'received');assert.equal(duplicate.id,pending.id)
+  assert.equal(pendingCancel.status,'received');assert.equal(pendingExpiry.status,'received')
+  assert.equal((await settled(pendingExpiry.id)).status,'expired')
+  assert.deepEqual(lines('pending-run'),[])
+  fs.writeFileSync(gate,'')
+  for(const item of [...occupied,pending,...backlog])assert.equal((await settled(item.id)).status,'succeeded')
+  assert.deepEqual(lines('pending-run'),['run']);assert.deepEqual(lines('pending-cancel'),[]);assert.deepEqual(lines('pending-expiry'),[])
+  assert.deepEqual(lines('pending-overflow'),[])
 
   await refused('Reusing a key for another script',await submit(`echo other >> ${marker('conflict')}`,{key}),400,'idempotency key was used for a different command')
   await refused('Reusing a key with another timeout',await submit(script,{key,timeoutSeconds:31}),400,'idempotency key was used for a different command')

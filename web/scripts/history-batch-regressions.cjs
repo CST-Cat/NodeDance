@@ -4,7 +4,7 @@ const { startCore, signIn, eventually, sleep, sqlite, holdSQLiteWriter } = requi
 const protocolAgent = require('./protocol-agent.cjs')
 
 async function historyWriteLock(core, session, agent, values) {
-  const jobId = 'fixture-history-lock'
+  const jobId = 'd'.repeat(64)
   const response = session.call('commands.get', { parameters: { nodeId: agent.nodeId, jobId } })
   const request = await agent.receiveType('host_request')
   assert.equal(request.payload.action, 'commands.get')
