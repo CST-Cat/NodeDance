@@ -1,7 +1,7 @@
 const {selectValue}=require('./arc-controls.cjs')
 const assert=require('node:assert/strict'),fs=require('node:fs'),os=require('node:os'),path=require('node:path'),net=require('node:net'),crypto=require('node:crypto')
 const {spawn,execFileSync}=require('node:child_process'),{chromium}=require('playwright')
-const {sqlite}=require('./core-fixture.cjs')
+const {eventually,sqlite}=require('./core-fixture.cjs')
 const root=path.resolve(__dirname,'../..'),binary=path.join(root,'.build/nodedance'),artifacts=path.join(root,'.build/guest-audit')
 fs.mkdirSync(artifacts,{recursive:true})
 async function freePort(){const s=net.createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p}
@@ -97,6 +97,7 @@ async function freePort(){const s=net.createServer();await new Promise(r=>s.list
   let sending=false;async function report(){if(sending)return;sending=true;try{sequence++;const post=async(type,payload)=>{write++;const response=await visitor.request.post(channel,{headers:{...agentHeaders,'X-Channel-Sequence':String(write),'X-Channel-Ack':ack},data:{version:1,type,generation,sequence,payload}});assert.ok(response.ok(),await response.text())};await post('heartbeat',{capabilities});const received=await visitor.request.get(channel,{headers:{...agentHeaders,'X-Channel-Ack':ack}});assert.ok(received.ok());ack=received.headers()['x-channel-sequence'];await post('metrics',snapshot())}finally{sending=false}}
   await report();keepalive=setInterval(()=>report().catch(e=>errors.push(String(e))),10000)
   let metricsReady=false;for(let i=0;i<100;i++){const sample=await(await admin.request.get(base+`/api/v1/nodes/${identity.nodeId}/metrics`)).json();if(sample.metrics?.cpu?.usagePercent?.value===25){metricsReady=true;break}await new Promise(r=>setTimeout(r,25))}assert.ok(metricsReady,'Core did not apply simulated metrics')
+  await eventually(()=>sqlite(database,'SELECT 1 FROM metrics_minute WHERE node_id=? AND metric_key=? LIMIT 1',[identity.nodeId,'cpu.usage_percent']).length===1,'Guest history sample was not persisted')
   const privateDomain=await admin.request.post(base+'/api/v1/domains',{headers,data:{name:'private-inventory.example',label:'PRIVATE DOMAIN INVENTORY'}});assert.equal(privateDomain.status(),201)
   const privateProvider=await admin.request.post(base+'/api/v1/certificates/providers',{headers,data:{name:'PRIVATE CERTIFICATE PROVIDER',kind:'cloudflare',zoneId:'a'.repeat(32),apiToken:'PRIVATE-DNS-TOKEN-NEVER-PUBLIC'}});assert.equal(privateProvider.status(),201)
   const privateComposeAlias=await admin.request.put(base+`/api/v1/nodes/${identity.nodeId}/preferences`,{headers,data:{targetKind:'compose_project',identity:'compose_project:'+'a'.repeat(64),alias:'PRIVATE COMPOSE DISPLAY NAME',visible:true}});assert.equal(privateComposeAlias.status(),204)

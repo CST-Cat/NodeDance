@@ -7,6 +7,7 @@ const { execFile } = require('node:child_process')
 const { once } = require('node:events')
 const { performance } = require('node:perf_hooks')
 const { promisify } = require('node:util')
+const { setTimeout: delay } = require('node:timers/promises')
 const { request } = require('playwright')
 const rootAgent = require('./agent-fixture.cjs')
 const protocolAgent = require('./protocol-agent.cjs')
@@ -161,6 +162,16 @@ async function verify() {
       })).status(), 204)
       assert.equal((await pending).status, 'running')
 
+      const slowerReceipt = enqueue(reporting.nodeId, { script: script('delayed-receipt'), timeoutSeconds: 15, confirm: true },
+        undefined, 202, { Prefer: session.operation('commands.submit').completion.receiptPreference })
+      slowerReceipt.catch(() => {})
+      const delayed = await reporting.receiveType('host_request')
+      const delayedJob = { ...job, id: delayed.payload.jobId, requestHash: delayed.payload.requestHash, output: 'result-after-delayed-receipt' }
+      await delay(60)
+      assert.equal((await publish(delayed.requestId, 202, { id: delayedJob.id, status: 'running', startedAt, requestHash: delayedJob.requestHash })).status(), 204)
+      assert.equal((await publish(delayedJob.id, 200, delayedJob)).status(), 204)
+      assert.equal((await slowerReceipt).output, delayedJob.output)
+
       const connection = ['--dev', '--server', core.base, '--state-dir', marker('queue-cli')]
       const login = runCore(['auth', 'login', ...connection, '--body', '-'], {
         input: JSON.stringify({ username: credentials.username, password: credentials.password }),
@@ -178,7 +189,7 @@ async function verify() {
       const cliResult = JSON.parse((await cli).stdout)
       assert.equal(cliResult.operation, 'commands.submit')
       assert.equal(cliResult.data.job.output, completed.output)
-      store('live_result_notification', { matching_digest_required: true, consumed_once: true, in_receipt: true, pending_when_result_unavailable: true, cli_without_followup: true })
+      store('live_result_notification', { matching_digest_required: true, consumed_once: true, in_receipt: true, pending_when_result_unavailable: true, waits_after_delayed_receipt: true, cli_without_followup: true })
     } finally {
       await reporting.close()
     }

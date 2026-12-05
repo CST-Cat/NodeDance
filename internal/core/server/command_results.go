@@ -93,7 +93,8 @@ func (s *Server) acceptCommandResult(c *agentConnection, requestID string, respo
 	slot.readUntil = s.now().Add(commandResultReadWindow)
 }
 
-func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, digest string, until time.Time) *protocol.CommandJob {
+func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, digest string, wait bool) *protocol.CommandJob {
+	waited := false
 	for {
 		c.hostMu.Lock()
 		slot := c.hostResults.find(id)
@@ -102,7 +103,7 @@ func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, dig
 			return nil
 		}
 		if result, expires := slot.result, slot.readUntil; result != nil {
-			if !until.IsZero() {
+			if wait {
 				*slot = commandResultSlot{}
 			}
 			c.hostMu.Unlock()
@@ -111,8 +112,7 @@ func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, dig
 			}
 			return nil
 		}
-		left := time.Until(until)
-		if left <= 0 {
+		if !wait || waited {
 			c.hostMu.Unlock()
 			return nil
 		}
@@ -121,7 +121,8 @@ func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, dig
 		}
 		ready := slot.ready
 		c.hostMu.Unlock()
-		timer := time.NewTimer(left)
+		waited = true
+		timer := time.NewTimer(commandReceiptWait)
 		select {
 		case <-ready:
 			timer.Stop()

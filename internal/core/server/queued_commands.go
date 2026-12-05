@@ -56,13 +56,6 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 		case http.MethodGet:
 			s.handleCommandList(w, r, ctx, nodeID)
 		case http.MethodPost:
-			var waitUntil time.Time
-			for preference := range strings.SplitSeq(r.Header.Get("Prefer"), ",") {
-				if strings.EqualFold(strings.TrimSpace(preference), control.CommandReceiptPreference) {
-					waitUntil = time.Now().Add(commandReceiptWait)
-					break
-				}
-			}
 			key := r.Header.Get("Idempotency-Key")
 			if len(key) < 8 || len(key) > 128 {
 				http.Error(w, "Idempotency-Key required", http.StatusBadRequest)
@@ -109,7 +102,16 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 			result, _, err := s.sendCommand(ctx, connection, request, false)
 			if err == nil && result.Status == http.StatusAccepted && result.Error == "" && result.Job != nil &&
 				result.Job.FinishedAt == nil && result.Job.ID == id && result.Job.RequestHash == digest {
-				if terminal := s.commandReceipt(ctx, connection, id, digest, waitUntil); terminal != nil {
+				wait := false
+				if result.Job.Status == "running" {
+					for preference := range strings.SplitSeq(r.Header.Get("Prefer"), ",") {
+						if strings.EqualFold(strings.TrimSpace(preference), control.CommandReceiptPreference) {
+							wait = true
+							break
+						}
+					}
+				}
+				if terminal := s.commandReceipt(ctx, connection, id, digest, wait); terminal != nil {
 					result.Job = terminal
 				}
 			}
