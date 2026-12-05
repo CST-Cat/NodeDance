@@ -645,5 +645,6 @@ CREATE TABLE IF NOT EXISTS queued_host_commands (
 
 CREATE INDEX IF NOT EXISTS queued_commands_due ON queued_host_commands(due_at) WHERE due_at>0;
 CREATE INDEX IF NOT EXISTS queued_commands_active ON queued_host_commands(node_id) WHERE status IN ('queued','dispatching','received','running');
+CREATE INDEX IF NOT EXISTS queued_commands_in_flight ON queued_host_commands(node_id,agent_id) WHERE status IN ('dispatching','received','running');
 CREATE INDEX IF NOT EXISTS queued_commands_history ON queued_host_commands(node_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS queued_commands_cleanup ON queued_host_commands(updated_at) WHERE due_at=0;

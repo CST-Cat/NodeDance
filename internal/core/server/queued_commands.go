@@ -23,9 +23,8 @@ import (
 )
 
 const (
-	queuePerNode        = 128
-	queueGlobal         = 2048
-	queueHistory        = 5000
+	queuePerNode        = 1024
+	queueGlobal         = 8192
 	queueMaxAttempts    = 4
 	queueResultWindow   = 24 * time.Hour
 	queueRetention      = 7 * 24 * time.Hour
@@ -44,7 +43,7 @@ const (
 var (
 	errQueueIdentity   = errors.New("no active enrolled Agent for this node")
 	errQueueConflict   = errors.New("Idempotency-Key is already bound to another command or TTL")
-	errQueueLimit      = errors.New("durable command queue or history limit reached")
+	errQueueLimit      = errors.New("durable command queue limit reached")
 	errQueueDispatched = errors.New("command can only be cancelled in the durable queue before dispatch")
 )
 
@@ -350,32 +349,14 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 	if agentID == "" {
 		return empty, errQueueIdentity
 	}
-	now := s.now().UTC()
-	var retained int
+	var full bool
 	if err := tx.QueryRowContext(ctx, `SELECT CASE
-		WHEN (SELECT COUNT(*) FROM queued_host_commands WHERE status IN `+queueActiveStatuses+`) >= ? THEN -1
-		WHEN (SELECT COUNT(*) FROM queued_host_commands WHERE status IN `+queueActiveStatuses+` AND node_id=?) >= ? THEN -1
-		ELSE (SELECT COUNT(*) FROM queued_host_commands) END`, queueGlobal, nodeID, queuePerNode).Scan(&retained); err != nil {
+		WHEN EXISTS(SELECT 1 FROM queued_host_commands WHERE node_id=? AND status IN `+queueActiveStatuses+` LIMIT 1 OFFSET ?) THEN 1
+		ELSE EXISTS(SELECT 1 FROM queued_host_commands WHERE status IN `+queueActiveStatuses+` LIMIT 1 OFFSET ?) END`, nodeID, queuePerNode-1, queueGlobal-1).Scan(&full); err != nil {
 		return empty, err
 	}
-	if retained < 0 {
+	if full {
 		return empty, errQueueLimit
-	}
-	if retained >= queueHistory {
-		needed := int64(retained - queueHistory + 1)
-		removed, err := tx.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE rowid IN (
-			SELECT rowid FROM queued_host_commands WHERE `+queueExpiredHistory+` ORDER BY updated_at,rowid LIMIT ?
-		)`, now.Add(-queueRetention).UnixNano(), needed)
-		if err != nil {
-			return empty, err
-		}
-		count, err := removed.RowsAffected()
-		if err != nil {
-			return empty, err
-		}
-		if count < needed {
-			return empty, errQueueLimit
-		}
 	}
 	id = protocol.CommandJobID(key)
 	aead, err := s.queueCipher()
@@ -387,6 +368,7 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 		return empty, err
 	}
 	ciphertext := aead.Seal(nil, nil, payload, []byte(nodeID+id))
+	now := s.now().UTC()
 	expires := now.Add(time.Duration(spec.TTLSeconds) * time.Second)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_host_commands(node_id,job_id,agent_id,actor_id,key_hash,agent_key,request_hash,command_blob,ttl_seconds,status,created_at,expires_at,updated_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`, nodeID, id, agentID, event.ActorID.Int64, keyHash, key, digest, ciphertext, spec.TTLSeconds, now.UnixNano(), expires.UnixNano(), now.UnixNano(), now.UnixNano()); err != nil {
 		return empty, err
@@ -437,6 +419,11 @@ type dueCommand struct {
 	ackPending, agentActive              bool
 }
 
+type queueWork struct {
+	node           string
+	acknowledgment bool
+}
+
 func (s *Server) dueQueuedCommands(ctx context.Context) ([]dueCommand, error) {
 	now := s.now().UnixNano()
 	reader := s.store.Reader()
@@ -458,7 +445,7 @@ func (s *Server) dueQueuedCommands(ctx context.Context) ([]dueCommand, error) {
 	}
 	rows, err := reader.QueryContext(ctx, `WITH ranked AS (
 		SELECT q.node_id,q.job_id,q.due_at,q.created_at,a.id IS NOT NULL AS agent_active,
-			ROW_NUMBER() OVER (PARTITION BY q.node_id ORDER BY q.due_at,q.created_at,q.job_id) AS node_rank
+			ROW_NUMBER() OVER (PARTITION BY q.node_id,q.ack_pending ORDER BY q.due_at,q.created_at,q.job_id) AS node_rank
 		FROM queued_host_commands q LEFT JOIN agent_devices a ON a.id=q.agent_id AND a.node_id=q.node_id AND a.revoked_at IS NULL
 		WHERE q.due_at>0 AND q.due_at<=? AND (
 			a.id IS NULL OR
@@ -500,16 +487,14 @@ func (s *Server) runQueuedCommands() {
 	ctx := s.agentContext
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	retention := time.NewTicker(time.Minute)
-	defer retention.Stop()
 	wake := time.NewTimer(time.Hour)
 	wake.Stop()
 	defer wake.Stop()
 	var ready <-chan time.Time
 	var active sync.WaitGroup
 	defer active.Wait()
-	tracked := map[string]bool{}
-	done := make(chan string, 64)
+	tracked := map[queueWork]bool{}
+	done := make(chan queueWork, 64)
 	for {
 		select {
 		case <-ctx.Done():
@@ -522,11 +507,6 @@ func (s *Server) runQueuedCommands() {
 				log.Printf("NodeDance command result notification: %v", err)
 			}
 		case <-s.commandQueueReady:
-		case <-retention.C:
-			if _, err := s.store.DB.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE `+queueExpiredHistory, s.now().Add(-queueRetention).UnixNano()); err != nil && ctx.Err() == nil {
-				log.Printf("NodeDance command queue retention: %v", err)
-			}
-			continue
 		case <-ticker.C:
 		case <-ready:
 			ready = nil
@@ -542,7 +522,39 @@ func (s *Server) runQueuedCommands() {
 	}
 }
 
-func (s *Server) dispatchDueCommands(ctx context.Context, active *sync.WaitGroup, tracked map[string]bool, done chan<- string) {
+func (s *Server) runQueuedCommandRetention() {
+	ctx := s.agentContext
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.pruneQueuedCommands(ctx, s.now().Add(-queueRetention).UnixNano()); err != nil && ctx.Err() == nil {
+				log.Printf("NodeDance command queue retention: %v", err)
+			}
+		}
+	}
+}
+
+func (s *Server) pruneQueuedCommands(ctx context.Context, cutoff int64) error {
+	const batchSize = 512
+	for {
+		result, err := s.store.DB.ExecContext(ctx, `DELETE FROM queued_host_commands WHERE rowid IN (
+			SELECT rowid FROM queued_host_commands WHERE `+queueExpiredHistory+` ORDER BY updated_at LIMIT ?
+		)`, cutoff, batchSize)
+		if err != nil {
+			return err
+		}
+		removed, err := result.RowsAffected()
+		if err != nil || removed < batchSize {
+			return err
+		}
+	}
+}
+
+func (s *Server) dispatchDueCommands(ctx context.Context, active *sync.WaitGroup, tracked map[queueWork]bool, done chan<- queueWork) {
 	jobs, err := s.dueQueuedCommands(ctx)
 	if err != nil && ctx.Err() == nil {
 		log.Printf("NodeDance command queue read: %v", err)
@@ -551,12 +563,13 @@ func (s *Server) dispatchDueCommands(ctx context.Context, active *sync.WaitGroup
 		if len(tracked) == cap(done) {
 			break
 		}
-		if tracked[job.node] {
+		key := queueWork{node: job.node, acknowledgment: job.ackPending}
+		if tracked[key] {
 			continue
 		}
-		tracked[job.node] = true
+		tracked[key] = true
 		active.Go(func() {
-			defer func() { done <- job.node }()
+			defer func() { done <- key }()
 			if err := s.processQueuedCommand(ctx, job); err != nil && ctx.Err() == nil {
 				log.Printf("NodeDance command queue update: %v", err)
 			}
@@ -668,6 +681,7 @@ func (s *Server) dispatchQueuedCommand(ctx context.Context, job dueCommand, c *a
 		return s.queueDefiniteRetry(ctx, job)
 	}
 	req := commandSubmissionRequest(&command, job.key, job.id, job.digest, expires)
+	req.WaitForResult = true
 	response, sent, err := s.sendCommand(requestCtx, c, req, true)
 	if !sent || err == nil && response.Status == http.StatusTooManyRequests {
 		now := s.now().UTC().UnixNano()

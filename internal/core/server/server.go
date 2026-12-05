@@ -494,6 +494,8 @@ func New(version string, options Options) (*Server, error) {
 	s.agentWait.Add(1)
 	go s.runBackgroundWorker("command-queue", s.runQueuedCommands)
 	s.agentWait.Add(1)
+	go s.runBackgroundWorker("command-queue-retention", s.runQueuedCommandRetention)
+	s.agentWait.Add(1)
 	go s.runBackgroundWorker("history-retention", s.historyRetentionWorker)
 	s.updateBackupChanges = make(chan struct{}, 1)
 	s.agentWait.Add(1)

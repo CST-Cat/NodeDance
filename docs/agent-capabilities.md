@@ -116,12 +116,12 @@ The host metric block also reports `diskIO.readBytesPerSecond` and `diskIO.write
 
 Web, CLI and TUI use `commands.submit`, `commands.list`, `commands.get` and `commands.cancel` for host commands. Submit `confirm: true`, the script and execution timeout, and a stable `Idempotency-Key` scoped to the node. The Agent keeps up to 64 waiting jobs and four active processes. Waiting jobs expire before execution at their queue deadline. The default queue TTL is 120 seconds. Set `allowOffline: true` and `ttlSeconds` in 1–86400 to authorize Core to retain a job for delivery after reconnect. Both policies use the same Agent queue and return the same `job` shape. The Agent advertises `agent.command-queue.v1` on the authenticated WebSocket or HTTP channel.
 
-允许离线投递时，Core 将加密任务和管理员审计写入同一 SQLite 事务后返回 HTTP 202。待投递作业每节点最多 128 个，全局最多 2,048 个。Core 保留已完成历史 7 天，历史和待处理任务合计最多 5,000 条。分派前会重新校验提交者的管理员权限及设备登记。Agent 忙时，任务返回等待队列，保留原有效期和重试额度。回复不确定时，Core 按原作业 ID 只读对账，执行中断或缺少可验证记录时保留 `unknown`。`commands.get` 可在节点离线时读取 Core 保存的结果和 `resultAcknowledgedAt`。
+允许离线投递时，Core 将加密任务和管理员审计写入同一 SQLite 事务后返回 HTTP 202。未完成作业每节点最多 1,024 个，全局最多 8,192 个。已完成记录保留 7 天，由后台分批清理。新任务额度只统计未完成作业。分派前会重新校验提交者的管理员权限及设备登记。Agent 忙时，任务返回等待队列，保留原有效期和重试额度。回复不确定时，Core 按原作业 ID 只读对账，执行中断或缺少可验证记录时保留 `unknown`。`commands.get` 可在节点离线时读取 Core 保存的结果和 `resultAcknowledgedAt`。
 
-Core 对同一节点顺序交付它保留的作业，并在不同节点间并发分派。重连后先核对已有执行记录，再交付有效期内的作业。操作者可取消仍留在 Core 或 Agent 队列里的任务，也可向已启动的作业发起取消。Agent 在启动脚本前再次检查有效期并持久化开始状态，重启时将未结作业标为中断。执行时限从作业进入执行槽起算，有效期和状态对账依赖两端时钟同步。
+Core 对同一节点一次只交付一条未结束的持久作业，并在不同节点间并发分派。上一条作业的终态在 Core 落盘后，下一条作业可以在上一条确认的同时投递。重连后先核对已有执行记录，再交付有效期内的作业。操作者可取消仍留在 Core 或 Agent 队列里的任务，也可向已启动的作业发起取消。Agent 在启动脚本前再次检查有效期并持久化开始状态，重启时将未结作业标为中断。执行时限从作业进入执行槽起算，有效期和状态对账依赖两端时钟同步。
 
-历史表已满时，新任务可以在受理事务中回收腾位所需的已过保留期记录。幂等键先查现有记录，未过保留期或仍需结果确认的记录继续保留。
+提交时先用幂等键查询原作业，已有作业的重试可以在队列满时返回原作业。后台清理按保留期回收已经完成对账的记录。
 
 在线提交由 Core 批量写入审计。审计提交成功后，Core 才把命令交给 Agent。Agent 持久化接收后返回作业 ID。幂等键重试返回原作业，存储异常返回 HTTP 500。
 
-Agent 将小型终态结果落盘后主动回传。Core 核对已投递作业的节点、作业 ID 和请求摘要，可在当前连接上直接回答一次查询。允许离线投递的作业先由 Core 保存终态，再向 Agent 确认。大结果、重连和漏报通过同一查询与对账流程取回。
+Agent 将小型终态结果落盘后放入及时返回的交付回执，或在后续主动回传。Core 核对已投递作业的节点、作业 ID 和请求摘要，可在当前连接上直接回答一次查询。允许离线投递的作业先由 Core 保存终态，再向 Agent 确认。大结果、重连和漏报通过同一查询与对账流程取回。
