@@ -8,24 +8,13 @@ import (
 	"github.com/CST-Cat/NodeDance/internal/protocol"
 )
 
-const (
-	commandResultReadWindow = 5 * time.Second
-	commandReceiptWait      = 25 * time.Millisecond
-)
+const commandResultReadWindow = 5 * time.Second
 
 type commandResultSlot struct {
 	id, digest string
 	retained   bool
 	result     *protocol.CommandJob
 	readUntil  time.Time
-	ready      chan struct{}
-}
-
-func (slot *commandResultSlot) notify() {
-	if slot.ready != nil {
-		close(slot.ready)
-		slot.ready = nil
-	}
 }
 
 type commandResultWindow struct {
@@ -52,9 +41,7 @@ func (s *Server) sendCommand(ctx context.Context, c *agentConnection, req protoc
 		}
 		window := c.hostResults
 		if slot := window.find(req.JobID); slot == nil {
-			next := &window.slots[window.next]
-			next.notify()
-			*next = commandResultSlot{id: req.JobID, digest: req.RequestHash, retained: retained}
+			window.slots[window.next] = commandResultSlot{id: req.JobID, digest: req.RequestHash, retained: retained}
 			window.next = (window.next + 1) % len(window.slots)
 		} else if slot.digest == req.RequestHash {
 			slot.retained = slot.retained || retained
@@ -80,7 +67,6 @@ func (s *Server) acceptCommandResult(c *agentConnection, requestID string, respo
 	if slot == nil || slot.digest != result.RequestHash || slot.result != nil {
 		return
 	}
-	slot.notify()
 	if slot.retained {
 		select {
 		case s.commandQueueResults <- retainedCommandResult{node: c.nodeID, agent: c.agentID, job: result}:
@@ -91,51 +77,6 @@ func (s *Server) acceptCommandResult(c *agentConnection, requestID string, respo
 	}
 	slot.result = result
 	slot.readUntil = s.now().Add(commandResultReadWindow)
-}
-
-func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, digest string, wait bool) *protocol.CommandJob {
-	waited := false
-	for {
-		c.hostMu.Lock()
-		slot := c.hostResults.find(id)
-		if slot == nil || slot.digest != digest || slot.retained {
-			c.hostMu.Unlock()
-			return nil
-		}
-		if result, expires := slot.result, slot.readUntil; result != nil {
-			if wait {
-				*slot = commandResultSlot{}
-			}
-			c.hostMu.Unlock()
-			if s.now().Before(expires) {
-				return result
-			}
-			return nil
-		}
-		if !wait || waited {
-			c.hostMu.Unlock()
-			return nil
-		}
-		if slot.ready == nil {
-			slot.ready = make(chan struct{})
-		}
-		ready := slot.ready
-		c.hostMu.Unlock()
-		waited = true
-		timer := time.NewTimer(commandReceiptWait)
-		select {
-		case <-ready:
-			timer.Stop()
-		case <-timer.C:
-			return nil
-		case <-ctx.Done():
-			timer.Stop()
-			return nil
-		case <-c.ctx.Done():
-			timer.Stop()
-			return nil
-		}
-	}
 }
 
 func (c *agentConnection) expireCommandResults(now time.Time) {
@@ -150,17 +91,19 @@ func (c *agentConnection) expireCommandResults(now time.Time) {
 	}
 }
 
-func (c *agentConnection) takeCommandResult(id string, now time.Time) *protocol.CommandJob {
+func (c *agentConnection) commandResult(id, digest string, now time.Time, consume bool) *protocol.CommandJob {
 	c.hostMu.Lock()
 	defer c.hostMu.Unlock()
 	slot := c.hostResults.find(id)
-	if slot == nil || slot.result == nil || slot.retained {
+	if slot == nil || slot.result == nil || slot.retained || digest != "" && digest != slot.digest {
 		return nil
 	}
-	result, expires := slot.result, slot.readUntil
-	*slot = commandResultSlot{}
-	if now.Before(expires) {
-		return result
+	result := slot.result
+	if !now.Before(slot.readUntil) {
+		result = nil
 	}
-	return nil
+	if consume || result == nil {
+		*slot = commandResultSlot{}
+	}
+	return result
 }

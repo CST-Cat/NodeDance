@@ -68,7 +68,7 @@ func readHTTPAgentFrame(w http.ResponseWriter, r *http.Request) (protocol.Envelo
 		return protocol.Envelope{}, [32]byte{}, errors.New("unsupported encoding")
 	}
 	b, e := io.ReadAll(io.LimitReader(body, protocol.MaxMessageBytes+1))
-	if e != nil || len(b) > protocol.MaxMessageBytes {
+	if e != nil {
 		return protocol.Envelope{}, [32]byte{}, errors.New("invalid Agent frame size")
 	}
 	defer clear(b)

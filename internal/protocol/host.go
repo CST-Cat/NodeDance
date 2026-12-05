@@ -356,6 +356,7 @@ type HostRequest struct {
 	IdempotencyKey string         `json:"idempotencyKey,omitempty"`
 	ExpiresAt      *time.Time     `json:"expiresAt,omitempty"`
 	RequestHash    string         `json:"requestHash,omitempty"`
+	WaitForResult  bool           `json:"waitForResult,omitempty"`
 }
 type CommandCleanup struct {
 	Archived int `json:"archived"`

@@ -117,6 +117,11 @@ module.exports=async function hostCommands(){
 
   const generation=async()=>{const response=await session.call('nodes.list');assert.equal(response.status(),200,await response.text());return (await response.json()).nodes.find(item=>item.nodeId===agent.nodeId).generation}
   const connected=await generation();assert.ok(connected>0)
+  const scriptPrefix="printf '%s\\n' large-escaped-command\n#"
+  const escapedScript=scriptPrefix+'<'.repeat(32*1024-Buffer.byteLength(scriptPrefix))
+  const escapedCommand=await settled((await accepted(escapedScript)).id)
+  assert.equal(escapedCommand.output,'large-escaped-command\n')
+  assert.equal(escapedCommand.status,'succeeded')
   const sized=await settled((await accepted(`head -c ${readable} /dev/zero | tr '\\0' x`)).id)
   assert.equal(sized.status,'succeeded');assert.equal(sized.exitCode,0);assert.equal(sized.truncated,false);assert.equal(sized.output.length,readable,'Output above 64 KiB and within the limit reads back whole');assert.ok(/^x+$/.test(sized.output))
   const escaped=await settled((await accepted(`head -c ${readable} /dev/zero | tr '\\0' '<'`)).id)

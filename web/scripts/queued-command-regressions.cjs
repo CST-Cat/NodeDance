@@ -134,6 +134,7 @@ async function verify() {
       const accepted = enqueue(reporting.nodeId, { script: script('notice'), timeoutSeconds: 15, confirm: true })
       accepted.catch(() => {})
       const frame = await reporting.receiveType('host_request')
+      assert.equal(frame.payload.waitForResult, undefined)
       const startedAt = new Date().toISOString()
       const job = { id: frame.payload.jobId, status: 'succeeded', startedAt, finishedAt: startedAt,
         requestHash: frame.payload.requestHash, output: 'notified-result', exitCode: 0 }
@@ -157,6 +158,7 @@ async function verify() {
       pending.catch(() => {})
       const next = await reporting.receiveType('host_request')
       assert.equal(next.payload.action, 'commands.queue-submit')
+      assert.equal(next.payload.waitForResult, true)
       assert.equal((await publish(next.requestId, 202, {
         id: next.payload.jobId, status: 'running', startedAt, requestHash: next.payload.requestHash,
       })).status(), 204)
@@ -166,10 +168,10 @@ async function verify() {
         undefined, 202, { Prefer: session.operation('commands.submit').completion.receiptPreference })
       slowerReceipt.catch(() => {})
       const delayed = await reporting.receiveType('host_request')
+      assert.equal(delayed.payload.waitForResult, true)
       const delayedJob = { ...job, id: delayed.payload.jobId, requestHash: delayed.payload.requestHash, output: 'result-after-delayed-receipt' }
       await delay(60)
-      assert.equal((await publish(delayed.requestId, 202, { id: delayedJob.id, status: 'running', startedAt, requestHash: delayedJob.requestHash })).status(), 204)
-      assert.equal((await publish(delayedJob.id, 200, delayedJob)).status(), 204)
+      assert.equal((await publish(delayed.requestId, 202, delayedJob)).status(), 204)
       assert.equal((await slowerReceipt).output, delayedJob.output)
 
       const connection = ['--dev', '--server', core.base, '--state-dir', marker('queue-cli')]
@@ -183,13 +185,13 @@ async function verify() {
       cli.catch(() => {})
       const command = await reporting.receiveType('host_request')
       assert.equal(command.payload.action, 'commands.queue-submit')
+      assert.equal(command.payload.waitForResult, true)
       const completed = { ...job, id: command.payload.jobId, requestHash: command.payload.requestHash, output: 'single-cli-result' }
-      assert.equal((await publish(completed.id, 200, completed)).status(), 204)
-      assert.equal((await publish(command.requestId, 202, { id: completed.id, status: 'running', startedAt, requestHash: completed.requestHash })).status(), 204)
+      assert.equal((await publish(command.requestId, 202, completed)).status(), 204)
       const cliResult = JSON.parse((await cli).stdout)
       assert.equal(cliResult.operation, 'commands.submit')
       assert.equal(cliResult.data.job.output, completed.output)
-      store('live_result_notification', { matching_digest_required: true, consumed_once: true, in_receipt: true, pending_when_result_unavailable: true, waits_after_delayed_receipt: true, cli_without_followup: true })
+      store('live_result_notification', { matching_digest_required: true, consumed_once: true, in_receipt: true, pending_when_result_unavailable: true, terminal_agent_receipt: true, cli_without_followup: true })
     } finally {
       await reporting.close()
     }

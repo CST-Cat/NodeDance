@@ -44,21 +44,28 @@ func (m *Manager) openArchive() error {
 			return err
 		}
 	}
+	read, err := db.Prepare("SELECT job_json FROM command_archive WHERE id=?")
+	if err != nil {
+		db.Close()
+		return err
+	}
 	m.archive = db
+	m.archivedCommand = read
 	return nil
 }
 
 func (m *Manager) readJob(id string, j *protocol.CommandJob) error {
-	if cached, ok := m.history[id]; ok && cached.Status == "unknown" {
-		*j = cached
-		return nil
-	}
-	err := localstate.Read(m.jobPath(id), j)
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
+	if cached, ok := m.history[id]; ok {
+		if cached.Status == "unknown" {
+			*j = cached
+			return nil
+		}
+		if err := localstate.Read(m.jobPath(id), j); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	var raw string
-	err = m.archive.QueryRow("SELECT job_json FROM command_archive WHERE id=?", id).Scan(&raw)
+	err := m.archivedCommand.QueryRow(id).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return os.ErrNotExist
 	}

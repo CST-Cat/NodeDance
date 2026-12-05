@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"reflect"
@@ -31,8 +30,7 @@ func ValidateJSON(schema any, raw []byte) error {
 	if err := decoder.Decode(&value); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
 	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
 		return fmt.Errorf("body must contain one JSON value")
 	}
 	return validateValue(schema, value, "body")

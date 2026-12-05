@@ -27,30 +27,38 @@ import (
 )
 
 type Manager struct {
-	sshMu    sync.Mutex
-	sshInfo  sshconnection.Info
-	mu       sync.Mutex
-	closed   bool
-	cancel   context.CancelFunc
-	settings protocol.AgentSettings
-	dir      string
-	ctx      context.Context
-	running  map[string]context.CancelFunc
-	pending  []pendingCommand
-	wg       sync.WaitGroup
-	archive  *sql.DB
-	history  map[string]protocol.CommandJob
-	results  chan protocol.CommandJob
+	sshMu           sync.Mutex
+	sshInfo         sshconnection.Info
+	mu              sync.Mutex
+	closed          bool
+	cancel          context.CancelFunc
+	settings        protocol.AgentSettings
+	dir             string
+	ctx             context.Context
+	running         map[string]runningCommand
+	pending         []pendingCommand
+	wg              sync.WaitGroup
+	archive         *sql.DB
+	archivedCommand *sql.Stmt
+	history         map[string]protocol.CommandJob
+	results         chan protocol.CommandJob
 }
 
 const commandWorkers = 4
 const commandQueueSize = 64
+const commandReceiptWait = 25 * time.Millisecond
+
+type runningCommand struct {
+	cancel  context.CancelFunc
+	receipt chan protocol.CommandJob
+}
 
 type pendingCommand struct {
 	job      protocol.CommandJob
 	spec     protocol.CommandSpec
 	deadline time.Time
 	timer    *time.Timer
+	receipt  chan protocol.CommandJob
 }
 
 func Open(ctx context.Context, dir string) (*Manager, error) {
@@ -64,7 +72,7 @@ func Open(ctx context.Context, dir string) (*Manager, error) {
 			cancel()
 		}
 	}()
-	m := &Manager{cancel: cancel, settings: protocol.DefaultAgentSettings(), dir: dir, ctx: ctx, running: map[string]context.CancelFunc{}, history: map[string]protocol.CommandJob{}, results: make(chan protocol.CommandJob, 8)}
+	m := &Manager{cancel: cancel, settings: protocol.DefaultAgentSettings(), dir: dir, ctx: ctx, running: map[string]runningCommand{}, history: map[string]protocol.CommandJob{}, results: make(chan protocol.CommandJob, 8)}
 	err := localstate.Read(filepath.Join(dir, "settings.json"), &m.settings)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -81,6 +89,7 @@ func Open(ctx context.Context, dir string) (*Manager, error) {
 	}
 	defer func() {
 		if !opened {
+			m.archivedCommand.Close()
 			m.archive.Close()
 		}
 	}()
@@ -142,10 +151,11 @@ func (m *Manager) Close() {
 	m.mu.Unlock()
 	m.wg.Wait()
 	if m.archive != nil {
+		m.archivedCommand.Close()
 		m.archive.Close()
 	}
 }
-func (m *Manager) Handle(req protocol.HostRequest) protocol.HostResponse {
+func (m *Manager) Handle(ctx context.Context, req protocol.HostRequest) protocol.HostResponse {
 	fail := func(status int, e error) protocol.HostResponse {
 		return protocol.HostResponse{Status: status, Error: e.Error()}
 	}
@@ -181,7 +191,7 @@ func (m *Manager) Handle(req protocol.HostRequest) protocol.HostResponse {
 		s := m.Settings()
 		return protocol.HostResponse{Status: 200, Settings: &s, SSH: &ssh, Diagnostics: map[string]any{"uid": os.Geteuid(), "pid": os.Getpid(), "stateDirectory": m.dir, "credential": "[redacted]", "settingsApply": "sampling on next interval; connection settings on reconnect", "updates": "built-in"}}
 	case "commands.queue-submit":
-		j, err := m.submit(req)
+		j, receipt, err := m.submit(req)
 		if err != nil {
 			if errors.Is(err, errCommandBusy) {
 				return fail(429, err)
@@ -190,6 +200,9 @@ func (m *Manager) Handle(req protocol.HostRequest) protocol.HostResponse {
 				return fail(410, err)
 			}
 			return fail(400, err)
+		}
+		if receipt != nil {
+			j = m.awaitReceipt(ctx, j, receipt)
 		}
 		return protocol.HostResponse{Status: 202, Job: &j}
 	case "commands.queue-ack":
@@ -212,8 +225,8 @@ func (m *Manager) Handle(req protocol.HostRequest) protocol.HostResponse {
 			return fail(500, errors.New("command state unavailable"))
 		}
 		if req.Action == "commands.cancel" {
-			if cancel := m.running[req.JobID]; cancel != nil {
-				cancel()
+			if run, ok := m.running[req.JobID]; ok {
+				run.cancel()
 			} else if index := m.pendingCommand(req.JobID); index >= 0 {
 				j = m.finishPendingLocked(index, "cancelled", "command cancelled before execution")
 			}
@@ -282,54 +295,54 @@ var (
 	errCommandExpired = errors.New("command expired before execution")
 )
 
-func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) {
+func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, chan protocol.CommandJob, error) {
 	if req.Command == nil || req.ExpiresAt == nil || req.RequestHash != protocol.CommandDigest(*req.Command) {
-		return protocol.CommandJob{}, errors.New("invalid command envelope")
+		return protocol.CommandJob{}, nil, errors.New("invalid command envelope")
 	}
 	if e := protocol.ValidateCommand(*req.Command); e != nil {
-		return protocol.CommandJob{}, e
+		return protocol.CommandJob{}, nil, e
 	}
 	if len(req.IdempotencyKey) < 8 || len(req.IdempotencyKey) > 128 {
-		return protocol.CommandJob{}, errors.New("Idempotency-Key must contain 8..128 bytes")
+		return protocol.CommandJob{}, nil, errors.New("Idempotency-Key must contain 8..128 bytes")
 	}
 	id := protocol.CommandJobID(req.IdempotencyKey)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.settings.DisableRemoteControl {
-		return protocol.CommandJob{}, errors.New("remote script execution disabled by Agent settings")
+		return protocol.CommandJob{}, nil, errors.New("remote script execution disabled by Agent settings")
 	}
 	if m.closed {
-		return protocol.CommandJob{}, errors.New("Agent is shutting down")
+		return protocol.CommandJob{}, nil, errors.New("Agent is shutting down")
 	}
 	var j protocol.CommandJob
 	if err := m.readJob(id, &j); err == nil {
 		if j.RequestHash != req.RequestHash {
-			return j, errors.New("idempotency key was used for a different command")
+			return j, nil, errors.New("idempotency key was used for a different command")
 		}
-		return j, nil
+		return j, nil, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return j, errors.New("command state unavailable")
+		return j, nil, errors.New("command state unavailable")
 	}
 	if !time.Now().Before(*req.ExpiresAt) {
-		return j, errCommandExpired
+		return j, nil, errCommandExpired
 	}
 	if len(m.pending) >= commandQueueSize {
-		return j, errCommandBusy
+		return j, nil, errCommandBusy
 	}
 	if len(m.history) >= maxCommandHistoryFiles {
 		if _, err := m.cleanupLocked(time.Now()); err != nil {
-			return j, err
+			return j, nil, err
 		}
-	}
-	if len(m.history) >= maxCommandHistoryFiles {
-		return j, errors.New("command history is occupied by unresolved work")
+		if len(m.history) >= maxCommandHistoryFiles {
+			return j, nil, errors.New("command history is occupied by unresolved work")
+		}
 	}
 	j = protocol.CommandJob{ID: id, Status: "received", StartedAt: time.Now().UTC(), RequestHash: req.RequestHash}
 	if len(m.pending) == 0 && len(m.running) < commandWorkers {
 		j.Status = "running"
 	}
 	if err := localstate.Write(m.jobPath(id), j); err != nil {
-		return j, err
+		return j, nil, err
 	}
 	m.history[id] = j
 	work := pendingCommand{job: j, spec: *req.Command, deadline: *req.ExpiresAt}
@@ -341,10 +354,35 @@ func (m *Manager) submit(req protocol.HostRequest) (protocol.CommandJob, error) 
 				m.finishPendingLocked(index, "expired", errCommandExpired.Error())
 			}
 		})
+	} else if req.WaitForResult {
+		work.receipt = make(chan protocol.CommandJob, 1)
 	}
 	m.pending = append(m.pending, work)
 	m.startCommandsLocked()
-	return j, nil
+	return j, work.receipt, nil
+}
+
+func (m *Manager) awaitReceipt(ctx context.Context, accepted protocol.CommandJob, receipt chan protocol.CommandJob) protocol.CommandJob {
+	timer := time.NewTimer(commandReceiptWait)
+	defer timer.Stop()
+	select {
+	case result := <-receipt:
+		return result
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if run := m.running[accepted.ID]; run.receipt == receipt {
+		run.receipt = nil
+		m.running[accepted.ID] = run
+	}
+	select {
+	case result := <-receipt:
+		return result
+	default:
+		return accepted
+	}
 }
 
 func (m *Manager) pendingCommand(id string) int {
@@ -364,8 +402,8 @@ func (m *Manager) finishPendingLocked(index int, status, reason string) protocol
 }
 
 func (m *Manager) cancelCommandsLocked() {
-	for _, cancel := range m.running {
-		cancel()
+	for _, run := range m.running {
+		run.cancel()
 	}
 	for len(m.pending) > 0 {
 		m.finishPendingLocked(len(m.pending)-1, "cancelled", "command cancelled before execution")
@@ -380,7 +418,7 @@ func (m *Manager) startCommandsLocked() {
 			work.timer.Stop()
 		}
 		ctx, cancel := context.WithTimeout(m.ctx, time.Duration(work.spec.TimeoutSeconds)*time.Second)
-		m.running[work.job.ID] = cancel
+		m.running[work.job.ID] = runningCommand{cancel: cancel, receipt: work.receipt}
 		m.wg.Go(func() {
 			defer cancel()
 			if job, started := m.startQueued(ctx, work.job, work.deadline); started {
@@ -493,6 +531,8 @@ func (m *Manager) finishLocked(j protocol.CommandJob) {
 		j.Status = "unknown"
 		j.Error = "command result persistence failed; inspect before issuing a new command"
 		fmt.Fprintln(os.Stderr, "could not persist command result")
+	} else if receipt := m.running[j.ID].receipt; receipt != nil {
+		receipt <- j
 	} else if j.CanNotify() {
 		select {
 		case m.results <- j:

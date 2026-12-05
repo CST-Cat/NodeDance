@@ -882,7 +882,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 					return errors.New("invalid host request")
 				}
 				var req protocol.HostRequest
-				if decodeSocketPayload(envelope.Payload, &req) != nil {
+				if protocol.DecodePayload(envelope.Payload, &req, protocol.MaxCommandRequestBytes) != nil {
 					return errors.New("invalid host payload")
 				}
 				select {
@@ -894,7 +894,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				}
 				go func(e protocol.Envelope, req protocol.HostRequest) {
 					defer func() { <-hostSlots }()
-					response := hostManager.Handle(req)
+					response := hostManager.Handle(ctx, req)
 					_ = writer.send(ctx, protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeHostResponse, Generation: generation, RequestID: e.RequestID, Payload: encodePayload(response)})
 				}(envelope, req)
 			case protocol.TypeUpdateRequest:

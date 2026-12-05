@@ -288,6 +288,9 @@ func (r *compiledRoute) lookup(path string, more bool) *RequestContract {
 }
 
 func (r RequestContract) ValidateBody(raw []byte) error {
+	if r.bodySchema == nil {
+		return nil
+	}
 	return ValidateJSON(r.bodySchema, raw)
 }
 

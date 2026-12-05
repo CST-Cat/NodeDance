@@ -80,7 +80,7 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 				return
 			}
 			id, digest := protocol.CommandJobID(key), protocol.CommandDigest(spec.CommandSpec)
-			stored, err := scanQueuedCommand(s.commandSpoolByKey.QueryRowContext(ctx, nodeID, id))
+			stored, err := lookupQueuedCommand(ctx, s.commandSpoolByKey, nodeID, id)
 			if !errors.Is(err, sql.ErrNoRows) {
 				if err == nil && stored.RequestHash != digest {
 					err = errQueueConflict
@@ -99,19 +99,16 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 			deadline := s.now().UTC().Add(time.Duration(ttl) * time.Second)
 			connection := s.agentConnectionForNode(nodeID)
 			request := commandSubmissionRequest(&spec.CommandSpec, key, id, digest, deadline)
+			for preference := range strings.SplitSeq(r.Header.Get("Prefer"), ",") {
+				if strings.EqualFold(strings.TrimSpace(preference), control.CommandReceiptPreference) {
+					request.WaitForResult = true
+					break
+				}
+			}
 			result, _, err := s.sendCommand(ctx, connection, request, false)
 			if err == nil && result.Status == http.StatusAccepted && result.Error == "" && result.Job != nil &&
 				result.Job.FinishedAt == nil && result.Job.ID == id && result.Job.RequestHash == digest {
-				wait := false
-				if result.Job.Status == "running" {
-					for preference := range strings.SplitSeq(r.Header.Get("Prefer"), ",") {
-						if strings.EqualFold(strings.TrimSpace(preference), control.CommandReceiptPreference) {
-							wait = true
-							break
-						}
-					}
-				}
-				if terminal := s.commandReceipt(ctx, connection, id, digest, wait); terminal != nil {
+				if terminal := connection.commandResult(id, digest, s.now(), request.WaitForResult); terminal != nil {
 					result.Job = terminal
 				}
 			}
@@ -130,7 +127,7 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	stored, err := scanQueuedCommand(s.commandSpoolByID.QueryRowContext(ctx, nodeID, id))
+	stored, err := lookupQueuedCommand(ctx, s.commandSpoolByID, nodeID, id)
 	if !errors.Is(err, sql.ErrNoRows) {
 		if err != nil || r.Method == http.MethodGet || stored.Status != "dispatching" && stored.Status != "received" && stored.Status != "running" {
 			if err == nil && r.Method == http.MethodDelete && stored.Status == "queued" {
@@ -272,6 +269,21 @@ func scanQueuedCommand(row queuedRow) (protocol.QueuedCommandJob, error) {
 		}
 	}
 	return item, nil
+}
+
+func lookupQueuedCommand(ctx context.Context, statement *sql.Stmt, nodeID, id string) (protocol.QueuedCommandJob, error) {
+	rows, err := statement.QueryContext(ctx, nodeID, id)
+	if err != nil {
+		return protocol.QueuedCommandJob{}, err
+	}
+	defer rows.Close()
+	if rows.Next() {
+		return scanQueuedCommand(rows)
+	}
+	if err := rows.Err(); err != nil {
+		return protocol.QueuedCommandJob{}, err
+	}
+	return protocol.QueuedCommandJob{}, sql.ErrNoRows
 }
 
 func unixNano(n int64) time.Time { return time.Unix(0, n).UTC() }

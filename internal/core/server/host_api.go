@@ -24,7 +24,7 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 		return protocol.HostResponse{}, false, errors.New("Agent host control unavailable")
 	}
 	if req.Action == "commands.get" {
-		if result := c.takeCommandResult(req.JobID, s.now()); result != nil {
+		if result := c.commandResult(req.JobID, "", s.now(), true); result != nil {
 			return protocol.HostResponse{Status: http.StatusOK, Job: result}, false, nil
 		}
 	}
@@ -73,11 +73,6 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	case response := <-waiter:
 		if req.Action == "commands.cleanup" && response.Status == http.StatusOK {
 			c.hostMu.Lock()
-			if c.hostResults != nil {
-				for i := range c.hostResults.slots {
-					c.hostResults.slots[i].notify()
-				}
-			}
 			c.hostResults = nil
 			c.hostMu.Unlock()
 		}
@@ -89,11 +84,11 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	}
 }
 func (s *Server) handleHostResponse(c *agentConnection, e protocol.Envelope) error {
-	if !c.capabilityNegotiated(protocol.CapabilityHost) || e.Generation != c.generation || e.Sequence != 0 || e.RequestID == "" || len(e.Payload) > protocol.MaxMessageBytes {
+	if !c.capabilityNegotiated(protocol.CapabilityHost) || e.Generation != c.generation || e.Sequence != 0 || e.RequestID == "" {
 		return errors.New("invalid host response")
 	}
 	var response protocol.HostResponse
-	if decodeAgentPayloadLimit(e.Payload, &response, protocol.MaxMessageBytes) != nil || response.Status < 200 || response.Status > 599 {
+	if protocol.DecodeJSON(e.Payload, &response) != nil || response.Status < 200 || response.Status > 599 {
 		return errors.New("invalid host response payload")
 	}
 	c.hostMu.Lock()
