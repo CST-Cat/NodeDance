@@ -13,7 +13,7 @@ export async function requestIntent(name: string, input: unknown, body?: BodyIni
     for(const [key,value] of body.entries()) entries.push(`${key}:${typeof value==='string'?value:await requestIntent('file',{},value)}`)
     content=JSON.stringify(entries)
   } else content=body?.toString()
-  const intentHeaders=[...(headers?.entries() ?? [])].filter(([key])=>key!=='idempotency-key').sort()
+  const intentHeaders=[...(headers?.entries() ?? [])].filter(([key])=>key!=='idempotency-key' && key!=='prefer').sort()
   const canonical=(value: unknown): unknown => Array.isArray(value)?value.map(canonical):value && typeof value==='object'?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,v])=>[key,canonical(v)])):value
   if(typeof body==='string'){try{
     const parsed=JSON.parse(body)

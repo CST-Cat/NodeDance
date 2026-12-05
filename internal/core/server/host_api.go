@@ -73,6 +73,11 @@ func (s *Server) sendAgentHost(ctx context.Context, c *agentConnection, req prot
 	case response := <-waiter:
 		if req.Action == "commands.cleanup" && response.Status == http.StatusOK {
 			c.hostMu.Lock()
+			if c.hostResults != nil {
+				for i := range c.hostResults.slots {
+					c.hostResults.slots[i].notify()
+				}
+			}
 			c.hostResults = nil
 			c.hostMu.Unlock()
 		}
@@ -164,15 +169,7 @@ func (s *Server) handleHostAPI(w http.ResponseWriter, r *http.Request, current *
 		return true
 	}
 	result, err := s.agentHost(ctx, parts[0], req)
-	if err != nil {
-		http.Error(w, err.Error(), 503)
-		return true
-	}
-	if result.Error != "" {
-		http.Error(w, result.Error, result.Status)
-		return true
-	}
-	if req.Action == "diagnostics" && result.SSH != nil {
+	if err == nil && result.Error == "" && req.Action == "diagnostics" && result.SSH != nil {
 		resolved, e := s.resolveNodeSSH(ctx, parts[0], *result.SSH)
 		if e != nil {
 			http.Error(w, "invalid SSH discovery response", 502)
@@ -180,8 +177,23 @@ func (s *Server) handleHostAPI(w http.ResponseWriter, r *http.Request, current *
 		}
 		result.SSH = &resolved
 	}
-	writeJSON(w, result.Status, result)
+	writeHostResponse(w, result, err)
 	return true
+}
+
+func writeHostResponse(w http.ResponseWriter, response protocol.HostResponse, err error) {
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	if response.Error != "" {
+		if response.Status == http.StatusTooManyRequests {
+			w.Header().Set("Retry-After", "1")
+		}
+		http.Error(w, response.Error, response.Status)
+		return
+	}
+	writeJSON(w, response.Status, response)
 }
 
 func (s *Server) resolveNodeSSH(ctx context.Context, node string, info sshconnection.Info) (sshconnection.Info, error) {

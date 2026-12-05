@@ -38,10 +38,19 @@ module.exports=async function({page,context,base,node,headers,catalog}){
     await execute();try{assert.equal((await response).status(),204,'Empty strings and omitted optional fields remain legal')}catch(error){console.error(await form.evaluate(el=>({fields:[...el.querySelectorAll('input,select,textarea')].map(x=>({label:x.parentElement.textContent,value:x.value,valid:x.validity.valid,message:x.validationMessage})),alert:el.parentElement.querySelector('[role=alert]')?.textContent})));throw error}
 
     const commands=[]
+    let terminalReceipt, commandReads=0
     await page.route('**/api/v1/nodes/*/commands',route=>{
       assert.equal(route.request().method(),'POST')
       commands.push(route.request().headers()['idempotency-key'])
+      if(terminalReceipt){
+        assert.equal(route.request().headers().prefer,catalog.operations.find(o=>o.name==='commands.submit').completion.receiptPreference)
+        return route.fulfill({status:202,json:{status:202,job:{id:'inline-job',status:terminalReceipt,output:'inline-output'}}})
+      }
       return route.fulfill({status:503,body:'Agent unavailable'})
+    })
+    await page.route('**/api/v1/nodes/*/commands/inline-job',route=>{
+      commandReads++
+      return route.fulfill({status:404,body:'The terminal receipt already included the result'})
     })
     await selectValue(select,'commands.submit')
     await field('nodeId').fill(node);await field('timeoutSeconds').fill('60');await selectValue(field('confirm'),'true')
@@ -62,6 +71,19 @@ module.exports=async function({page,context,base,node,headers,catalog}){
     await field('script').fill('true');await field('timeoutSeconds').fill('60');await selectValue(field('confirm'),'true')
     response=page.waitForResponse(r=>r.url().endsWith('/commands'));await execute();await response
     assert.equal(commands[3],commands[2],'Reload must restore the uncertain execution key')
+
+    await form.getByRole('checkbox').last().check()
+    terminalReceipt='succeeded'
+    await execute()
+    await page.waitForFunction(()=>document.querySelector('[data-testid=operation-result]')?.textContent.includes('inline-output'))
+    await form.getByRole('button',{name:'Execute',exact:true}).waitFor()
+    assert.equal(commands[4],commands[3],'Waiting for a receipt must preserve the request key')
+    assert.equal(commandReads,0)
+    terminalReceipt='failed'
+    await form.getByRole('button',{name:'New execution key'}).click()
+    await execute()
+    await page.locator('.operation-console [role=alert]').filter({hasText:'failed'}).waitFor()
+    assert.equal(commandReads,0)
 
     await selectValue(select,'files.upload');await field('nodeId').fill(node);await field('path').fill('/audit.txt');await field('X-File-Version').fill('observed-version')
     await form.locator('input[type=file]').setInputFiles({name:'audit.txt',mimeType:'text/plain',buffer:Buffer.from('audit')})

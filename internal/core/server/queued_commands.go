@@ -13,9 +13,11 @@ import (
 	"log"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/CST-Cat/NodeDance/internal/control"
 	"github.com/CST-Cat/NodeDance/internal/core/audit"
 	"github.com/CST-Cat/NodeDance/internal/protocol"
 )
@@ -54,6 +56,13 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 		case http.MethodGet:
 			s.handleCommandList(w, r, ctx, nodeID)
 		case http.MethodPost:
+			var waitUntil time.Time
+			for preference := range strings.SplitSeq(r.Header.Get("Prefer"), ",") {
+				if strings.EqualFold(strings.TrimSpace(preference), control.CommandReceiptPreference) {
+					waitUntil = time.Now().Add(commandReceiptWait)
+					break
+				}
+			}
 			key := r.Header.Get("Idempotency-Key")
 			if len(key) < 8 || len(key) > 128 {
 				http.Error(w, "Idempotency-Key required", http.StatusBadRequest)
@@ -77,9 +86,10 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 				writeQueueResponse(w, r, http.StatusAccepted, item, err)
 				return
 			}
-			stored, err := scanQueuedCommand(s.commandSpoolByKey.QueryRowContext(ctx, nodeID, hashText(key)))
+			id, digest := protocol.CommandJobID(key), protocol.CommandDigest(spec.CommandSpec)
+			stored, err := scanQueuedCommand(s.commandSpoolByKey.QueryRowContext(ctx, nodeID, id))
 			if !errors.Is(err, sql.ErrNoRows) {
-				if err == nil && stored.RequestHash != protocol.CommandDigest(spec.CommandSpec) {
+				if err == nil && stored.RequestHash != digest {
 					err = errQueueConflict
 				}
 				writeQueueResponse(w, r, http.StatusAccepted, stored, err)
@@ -94,8 +104,16 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 				ttl = 120
 			}
 			deadline := s.now().UTC().Add(time.Duration(ttl) * time.Second)
-			result, _, err := s.sendCommand(ctx, s.agentConnectionForNode(nodeID), commandSubmissionRequest(&spec.CommandSpec, key, protocol.CommandDigest(spec.CommandSpec), deadline), false)
-			writeHostCommandResponse(w, result, err)
+			connection := s.agentConnectionForNode(nodeID)
+			request := commandSubmissionRequest(&spec.CommandSpec, key, id, digest, deadline)
+			result, _, err := s.sendCommand(ctx, connection, request, false)
+			if err == nil && result.Status == http.StatusAccepted && result.Error == "" && result.Job != nil &&
+				result.Job.FinishedAt == nil && result.Job.ID == id && result.Job.RequestHash == digest {
+				if terminal := s.commandReceipt(ctx, connection, id, digest, waitUntil); terminal != nil {
+					result.Job = terminal
+				}
+			}
+			writeHostResponse(w, result, err)
 		default:
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		}
@@ -133,26 +151,11 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 		}
 	}
 	result, err := s.agentHost(ctx, nodeID, protocol.HostRequest{Action: action, JobID: id})
-	writeHostCommandResponse(w, result, err)
+	writeHostResponse(w, result, err)
 }
 
-func commandSubmissionRequest(command *protocol.CommandSpec, key, digest string, expires time.Time) protocol.HostRequest {
-	return protocol.HostRequest{Action: "commands.queue-submit", Command: command, IdempotencyKey: key, RequestHash: digest, ExpiresAt: &expires}
-}
-
-func writeHostCommandResponse(w http.ResponseWriter, response protocol.HostResponse, err error) {
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusServiceUnavailable)
-		return
-	}
-	if response.Error != "" {
-		if response.Status == http.StatusTooManyRequests {
-			w.Header().Set("Retry-After", "1")
-		}
-		http.Error(w, response.Error, response.Status)
-		return
-	}
-	writeJSON(w, response.Status, response)
+func commandSubmissionRequest(command *protocol.CommandSpec, key, id, digest string, expires time.Time) protocol.HostRequest {
+	return protocol.HostRequest{Action: "commands.queue-submit", Command: command, IdempotencyKey: key, JobID: id, RequestHash: digest, ExpiresAt: &expires}
 }
 
 func viewQueuedCommand(q protocol.QueuedCommandJob) protocol.CommandJob {
@@ -193,7 +196,7 @@ func (s *Server) handleCommandList(w http.ResponseWriter, r *http.Request, ctx c
 	if s.agentConnectionForNode(nodeID) != nil {
 		live, err := s.agentHost(ctx, nodeID, protocol.HostRequest{Action: "commands.list"})
 		if len(stored) == 0 && (err != nil || live.Error != "") {
-			writeHostCommandResponse(w, live, err)
+			writeHostResponse(w, live, err)
 			return
 		}
 		for _, item := range live.Jobs {
@@ -650,7 +653,7 @@ func (s *Server) dispatchQueuedCommand(ctx context.Context, job dueCommand, c *a
 	if requestCtx.Err() != nil {
 		return s.queueDefiniteRetry(ctx, job)
 	}
-	req := commandSubmissionRequest(&command, job.key, job.digest, expires)
+	req := commandSubmissionRequest(&command, job.key, job.id, job.digest, expires)
 	response, sent, err := s.sendCommand(requestCtx, c, req, true)
 	if !sent || err == nil && response.Status == http.StatusTooManyRequests {
 		now := s.now().UTC().UnixNano()

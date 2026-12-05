@@ -44,6 +44,10 @@ module.exports=async function attack({base,page,visitor,admin,headers,current,id
  const privateOperations=catalog.operations.filter(o=>!publicPaths.has(o.path)&&!o.path.startsWith('/api/v1/public/'))
  console.log('GUEST SECURITY: private operations',privateOperations.length)
  for(let i=0;i<privateOperations.length;i+=8){await Promise.all(privateOperations.slice(i,i+8).map(async o=>{const r=await browserRequest(target(o),o.method,payload,hostileHeaders);record('catalog:'+o.name,r.status===401,{status:r.status})}))}
+ const submit=shareOp('commands.submit')
+ assert.ok(submit.completion.receiptPreference)
+ const receipt=await browserRequest(target(submit),submit.method,{script:'true',confirm:true,timeoutSeconds:3},{...hostileHeaders,Prefer:submit.completion.receiptPreference})
+ record('command-receipt-requires-administrator',receipt.status===401,{status:receipt.status})
 
  const savedMemo=await(await admin.request.get(base+'/api/v1/dashboard/memo')).json()
  const memoWrite=await admin.request.put(base+'/api/v1/dashboard/memo',{headers,data:{content:'PRIVATE-OVERVIEW-MEMO <script>window.__memoLeak=1</script>',revision:savedMemo.revision}})

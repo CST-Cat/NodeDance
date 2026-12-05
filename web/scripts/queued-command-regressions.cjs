@@ -3,12 +3,14 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { execFile } = require('node:child_process')
 const { once } = require('node:events')
 const { performance } = require('node:perf_hooks')
+const { promisify } = require('node:util')
 const { request } = require('playwright')
 const rootAgent = require('./agent-fixture.cjs')
 const protocolAgent = require('./protocol-agent.cjs')
-const { startCore, signIn, eventually, sqlite } = require('./core-fixture.cjs')
+const { binary, startCore, runCore, signIn, eventually, sqlite } = require('./core-fixture.cjs')
 
 async function verify() {
   const files = fs.mkdtempSync(path.join(os.tmpdir(), 'nodedance-queue-effect-'))
@@ -26,8 +28,8 @@ async function verify() {
     return response
   }
   const readJob = async response => (await response.json()).job
-  const enqueue = async (node, payload, key = crypto.randomUUID(), expected = 202) => {
-    const response = await status('commands.submit', { parameters: { nodeId: node }, data: payload, headers: { 'Idempotency-Key': key } }, expected)
+  const enqueue = async (node, payload, key = crypto.randomUUID(), expected = 202, headers = {}) => {
+    const response = await status('commands.submit', { parameters: { nodeId: node }, data: payload, headers: { ...headers, 'Idempotency-Key': key } }, expected)
     if (expected === 202) return readJob(response)
   }
   const read = async (node, id) => readJob(await status('commands.get', { parameters: change(node, id) }, 200))
@@ -138,7 +140,10 @@ async function verify() {
       assert.equal((await publish(job.id, 200, { ...job, requestHash: '0'.repeat(64), output: 'bad-notice' })).status(), 204)
       assert.equal((await publish(job.id, 200, job)).status(), 204)
       assert.equal((await publish(frame.requestId, 202, { id: job.id, status: 'running', startedAt, requestHash: job.requestHash })).status(), 204)
-      assert.equal((await accepted).id, job.id)
+      const receipt = await accepted
+      assert.equal(receipt.id, job.id)
+      assert.equal(receipt.status, 'succeeded')
+      assert.equal(receipt.output, job.output)
       assert.equal((await read(reporting.nodeId, job.id)).output, job.output)
       const inspection = read(reporting.nodeId, job.id)
       inspection.catch(() => {})
@@ -146,7 +151,34 @@ async function verify() {
       assert.equal(query.payload.action, 'commands.get')
       assert.equal((await publish(query.requestId, 200, job)).status(), 204)
       assert.equal((await inspection).output, job.output)
-      store('live_result_notification', { matching_digest_required: true, consumed_once: true, before_receipt: true })
+      const pending = enqueue(reporting.nodeId, { script: script('longer-command'), timeoutSeconds: 15, confirm: true },
+        undefined, 202, { Prefer: session.operation('commands.submit').completion.receiptPreference })
+      pending.catch(() => {})
+      const next = await reporting.receiveType('host_request')
+      assert.equal(next.payload.action, 'commands.queue-submit')
+      assert.equal((await publish(next.requestId, 202, {
+        id: next.payload.jobId, status: 'running', startedAt, requestHash: next.payload.requestHash,
+      })).status(), 204)
+      assert.equal((await pending).status, 'running')
+
+      const connection = ['--dev', '--server', core.base, '--state-dir', marker('queue-cli')]
+      const login = runCore(['auth', 'login', ...connection, '--body', '-'], {
+        input: JSON.stringify({ username: credentials.username, password: credentials.password }),
+      })
+      assert.equal(login.status, 0, login.stderr)
+      const cli = promisify(execFile)(binary, ['call', 'commands.submit', ...connection, '--wait', '--timeout', '5s',
+        '--idempotency-key', crypto.randomUUID(), '--params', JSON.stringify({ nodeId: reporting.nodeId }),
+        '--body', JSON.stringify({ script: script('cli-notice'), timeoutSeconds: 15, confirm: true })], { timeout: 10000 })
+      cli.catch(() => {})
+      const command = await reporting.receiveType('host_request')
+      assert.equal(command.payload.action, 'commands.queue-submit')
+      const completed = { ...job, id: command.payload.jobId, requestHash: command.payload.requestHash, output: 'single-cli-result' }
+      assert.equal((await publish(completed.id, 200, completed)).status(), 204)
+      assert.equal((await publish(command.requestId, 202, { id: completed.id, status: 'running', startedAt, requestHash: completed.requestHash })).status(), 204)
+      const cliResult = JSON.parse((await cli).stdout)
+      assert.equal(cliResult.operation, 'commands.submit')
+      assert.equal(cliResult.data.job.output, completed.output)
+      store('live_result_notification', { matching_digest_required: true, consumed_once: true, in_receipt: true, pending_when_result_unavailable: true, cli_without_followup: true })
     } finally {
       await reporting.close()
     }

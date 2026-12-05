@@ -114,9 +114,12 @@ export default function OperationConsole(input: Props) {
         return item.operation + JSON.stringify(item.input);
       }
       function forgetObservation(item: PendingObservation) {
-        pendingObservations.value = pendingObservations.value.filter(
-          (v) => observationKey(v) !== observationKey(item),
+        const key = observationKey(item);
+        const remaining = pendingObservations.value.filter(
+          (v) => observationKey(v) !== key,
         );
+        if (remaining.length === pendingObservations.value.length) return;
+        pendingObservations.value = remaining;
         saveObservations();
       }
       function rememberObservation(item: PendingObservation) {
@@ -238,6 +241,10 @@ export default function OperationConsole(input: Props) {
           const headers: Record<string, string> = Object.fromEntries(
             Object.entries(requestHeaders).filter(([, value]) => value !== ""),
           );
+          const wait = waitForCompletion.value;
+          const completion = current.completion;
+          if (wait && completion?.receiptPreference && !headers.Prefer)
+            headers.Prefer = completion.receiptPreference;
           const jsonBody = operationBody(
             current,
             values,
@@ -403,7 +410,7 @@ export default function OperationConsole(input: Props) {
               append(t("operations.downloaded"));
             } else {
               append(result ?? t("operations.completed"));
-              if (current.completion) {
+              if (completion) {
                 const follow = completionInput(
                   current,
                   request,
@@ -414,14 +421,17 @@ export default function OperationConsole(input: Props) {
                   operation: current.name,
                   ...follow,
                 };
-                if (
-                  !current.completion.terminalStatuses.includes(
-                    completionStatus(current, result),
-                  )
-                )
-                  rememberObservation(pending);
-                if (waitForCompletion.value)
-                  await observe(current, pending, generation, controller);
+                const status = completionStatus(current, result, false);
+                const terminal = completion.terminalStatuses.includes(status);
+                if (terminal && completion.receiptPreference) {
+                  forgetObservation(pending);
+                  if (wait && !completion.successStatuses.includes(status))
+                    throw new Error(`${t("operations.finishedStatus")}: ${status}`);
+                } else {
+                  if (!terminal) rememberObservation(pending);
+                  if (wait)
+                    await observe(current, pending, generation, controller);
+                }
               }
             }
           }

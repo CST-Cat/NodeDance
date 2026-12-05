@@ -19,7 +19,7 @@ lines = [
     'Use `--check` to detect drift. The running Core remains authoritative; clients discover '
     'its actual contract. Rows describe entry/executor coverage, not a claim that every '
     'root/Docker side effect has been integration-tested.', '',
-    'CLI and TUI share `terminalOperations`, `executeFinite`, the Core client, JSONL streams, '
+    'CLI and TUI share `terminalOperations`, finite operation submission, completion observation, the Core client, JSONL streams, '
     'interactive terminal, and update workflow. Web graphical interactions may differ; '
     'shared management changes use the same Core contract.', '',
     f'## Remote operations ({len(remote)})', '',

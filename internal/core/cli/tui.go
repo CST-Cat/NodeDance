@@ -464,11 +464,14 @@ func runTUI(ctx context.Context, args []string, lookup LookupEnv, stdin io.Reade
 				<-done
 			}
 		} else {
-			result := executeFinite(requestCtx, client, catalog, o, in, upload, outputPath, false, nil)
+			result := submitFinite(requestCtx, client, o, in, upload, outputPath, wait)
 			if wait && result.Error == "" {
+				completed, terminal := o.Completion.ReceiptResult(result)
+				if terminal {
+					result = completed
+					goto observationDone
+				}
 				observed = true
-				accepted, _ := json.Marshal(result)
-				write(string(accepted) + "\n")
 				done := make(chan control.Result, 1)
 				go func() {
 					final := client.Wait(requestCtx, catalog, o, in, result, func(update control.Result) { raw, _ := json.Marshal(update); write(string(raw) + "\n") })

@@ -1,6 +1,6 @@
 # Guest display / 游客展示
 
-Host command submission, observation, history and cancellation require an administrator session, including commands authorized for offline delivery. The guest display contains no command state or output.
+Host command submission, observation, history and cancellation require an administrator session, including commands authorized for offline delivery. This also covers terminal results returned with a submission receipt. The guest display contains no command state or output.
 
 Multi-node file transfer and retry remain private Core operations. The separate rsync/chunk data WebSockets require bound, one-use task credentials; a public guest page or an administrator cookie does not authorize them. No source paths, transfer descriptors, partial contents or task credentials enter the public display. 多机文件对传与重试仅用于私有管理，独立数据连接需要一次性任务凭证，不会向游客公开文件路径、任务描述符或内容。
 

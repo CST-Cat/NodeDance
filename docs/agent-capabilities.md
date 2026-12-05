@@ -37,6 +37,7 @@ nodedance call agents.diagnostics --params '{"nodeId":"NODE_UUID"}'
 nodedance call metrics.catalog
 nodedance call nodes.asset --params '{"nodeId":"NODE_UUID"}'
 nodedance call nodes.save-asset --params '{"nodeId":"NODE_UUID"}' --body @/private/node-asset.json
+nodedance call commands.submit --params '{"nodeId":"NODE_UUID"}' --body @/private/script.json --idempotency-key host-change-001 --wait
 nodedance call commands.batch --body @/private/batch-script.json --idempotency-key fleet-change-001
 nodedance call commands.batch-status --params '{"batchId":"BATCH_ID"}'
 nodedance call probes.batch --body @/private/batch-probe.json --idempotency-key fleet-probe-001
@@ -46,6 +47,8 @@ nodedance tui
 ```
 
 TUI 搜索上述操作名，填写由 Core 提供的参数与请求体，提交后查看 JSON 结果。所有新增操作同样可在 Web 通用操作台调用。
+
+在线命令的 HTTP 202 响应可能已经携带终态和输出。CLI 的 `--wait`、TUI 和 Web 的等待选项会尝试在提交时一并取得结果。仍在执行时，通过同一个任务 ID 继续观察。
 
 批量脚本请求示例：
 

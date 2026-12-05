@@ -8,13 +8,24 @@ import (
 	"github.com/CST-Cat/NodeDance/internal/protocol"
 )
 
-const commandResultReadWindow = 5 * time.Second
+const (
+	commandResultReadWindow = 5 * time.Second
+	commandReceiptWait      = 25 * time.Millisecond
+)
 
 type commandResultSlot struct {
 	id, digest string
 	retained   bool
 	result     *protocol.CommandJob
 	readUntil  time.Time
+	ready      chan struct{}
+}
+
+func (slot *commandResultSlot) notify() {
+	if slot.ready != nil {
+		close(slot.ready)
+		slot.ready = nil
+	}
 }
 
 type commandResultWindow struct {
@@ -35,14 +46,15 @@ func (window *commandResultWindow) find(id string) *commandResultSlot {
 
 func (s *Server) sendCommand(ctx context.Context, c *agentConnection, req protocol.HostRequest, retained bool) (protocol.HostResponse, bool, error) {
 	if c != nil && c.capabilityEnabled(protocol.CapabilityCommandQueue) {
-		req.JobID = protocol.CommandJobID(req.IdempotencyKey)
 		c.hostMu.Lock()
 		if c.hostResults == nil {
 			c.hostResults = new(commandResultWindow)
 		}
 		window := c.hostResults
 		if slot := window.find(req.JobID); slot == nil {
-			window.slots[window.next] = commandResultSlot{id: req.JobID, digest: req.RequestHash, retained: retained}
+			next := &window.slots[window.next]
+			next.notify()
+			*next = commandResultSlot{id: req.JobID, digest: req.RequestHash, retained: retained}
 			window.next = (window.next + 1) % len(window.slots)
 		} else if slot.digest == req.RequestHash {
 			slot.retained = slot.retained || retained
@@ -68,6 +80,7 @@ func (s *Server) acceptCommandResult(c *agentConnection, requestID string, respo
 	if slot == nil || slot.digest != result.RequestHash || slot.result != nil {
 		return
 	}
+	slot.notify()
 	if slot.retained {
 		select {
 		case s.commandQueueResults <- retainedCommandResult{node: c.nodeID, agent: c.agentID, job: result}:
@@ -78,6 +91,50 @@ func (s *Server) acceptCommandResult(c *agentConnection, requestID string, respo
 	}
 	slot.result = result
 	slot.readUntil = s.now().Add(commandResultReadWindow)
+}
+
+func (s *Server) commandReceipt(ctx context.Context, c *agentConnection, id, digest string, until time.Time) *protocol.CommandJob {
+	for {
+		c.hostMu.Lock()
+		slot := c.hostResults.find(id)
+		if slot == nil || slot.digest != digest || slot.retained {
+			c.hostMu.Unlock()
+			return nil
+		}
+		if result, expires := slot.result, slot.readUntil; result != nil {
+			if !until.IsZero() {
+				*slot = commandResultSlot{}
+			}
+			c.hostMu.Unlock()
+			if s.now().Before(expires) {
+				return result
+			}
+			return nil
+		}
+		left := time.Until(until)
+		if left <= 0 {
+			c.hostMu.Unlock()
+			return nil
+		}
+		if slot.ready == nil {
+			slot.ready = make(chan struct{})
+		}
+		ready := slot.ready
+		c.hostMu.Unlock()
+		timer := time.NewTimer(left)
+		select {
+		case <-ready:
+			timer.Stop()
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-c.ctx.Done():
+			timer.Stop()
+			return nil
+		}
+	}
 }
 
 func (c *agentConnection) expireCommandResults(now time.Time) {

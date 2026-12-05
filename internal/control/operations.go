@@ -54,12 +54,13 @@ type UploadContract struct {
 }
 
 type CompletionContract struct {
-	Operation        string            `json:"operation"`
-	Params           map[string]string `json:"params"`
-	Query            map[string]string `json:"query,omitempty"`
-	StatusPath       string            `json:"statusPath"`
-	TerminalStatuses []string          `json:"terminalStatuses"`
-	SuccessStatuses  []string          `json:"successStatuses"`
+	Operation         string            `json:"operation"`
+	Params            map[string]string `json:"params"`
+	Query             map[string]string `json:"query,omitempty"`
+	StatusPath        string            `json:"statusPath"`
+	TerminalStatuses  []string          `json:"terminalStatuses"`
+	SuccessStatuses   []string          `json:"successStatuses"`
+	ReceiptPreference string            `json:"receiptPreference,omitempty"`
 }
 
 func op(name, method, path, description string, body any, query ...string) Operation {

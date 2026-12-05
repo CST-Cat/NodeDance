@@ -38,7 +38,15 @@ export interface CoreOperation {
   maxBodyBytes?: number
   maxResponseBytes?: number
   responseSchema?: BodySchema
-  completion?: { operation: string; params: Record<string,string>; query?: Record<string,string>; statusPath: string; terminalStatuses: string[]; successStatuses: string[] }
+  completion?: {
+    operation: string
+    params: Record<string, string>
+    query?: Record<string, string>
+    statusPath: string
+    terminalStatuses: string[]
+    successStatuses: string[]
+    receiptPreference?: string
+  }
   duplex?: boolean
 }
 
@@ -129,10 +137,11 @@ export function completionInput(operation: CoreOperation, input: OperationInput,
   return { name:operation.completion.operation, input:{params,query} }
 }
 
-export function completionStatus(operation: CoreOperation, data: unknown): string {
+export function completionStatus(operation: CoreOperation, data: unknown, required = true): string {
   const value=operation.completion?.statusPath.split('.').reduce<unknown>((value,key)=>value && typeof value==='object' ? (value as Record<string,unknown>)[key] : undefined,data)
-  if(typeof value!=='string'||!value)throw new Error('Core completion response has no status')
-  return value
+  if (typeof value === 'string' && value) return value
+  if (required) throw new Error('Core completion response has no status')
+  return ''
 }
 export interface OperationInput {
   params?: Record<string, string>

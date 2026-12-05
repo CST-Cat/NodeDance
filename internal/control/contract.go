@@ -17,6 +17,8 @@ import (
 	"github.com/CST-Cat/NodeDance/internal/update"
 )
 
+const CommandReceiptPreference = "wait=1"
+
 func describeTransport(o *Operation) {
 	if o.Transport == "json" || o.Transport == "terminal" {
 		o.ResponseSchema = map[string]any{"type": "object"}
@@ -193,6 +195,8 @@ func describeTransport(o *Operation) {
 		completion("commands.get", "jobId", "data.job.id", "job.status")
 		o.Completion.Params["nodeId"] = "params.nodeId"
 		o.Completion.TerminalStatuses = []string{"succeeded", "failed", "cancelled", "timed_out", "interrupted", "expired", "unknown"}
+		o.Completion.ReceiptPreference = CommandReceiptPreference
+		o.Headers["Prefer"] = map[string]any{"type": "string", "maxBytes": 256, "description": "Use wait=1 to briefly wait for the terminal result in the submission response"}
 	case "deployments.create":
 		completion("deployments.get", "taskId", "data.taskId", "status")
 	case "updates.apply", "updates.rollback":
