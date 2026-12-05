@@ -116,6 +116,7 @@ type Server struct {
 	history                    *corehistory.Store
 	historyWriter              *corehistory.BatchWriter
 	commandAudit               *audit.BatchWriter
+	commandQueueReady          chan struct{}
 	dashboardPreferences       *dashboard.Repository
 	tasks                      *coretasks.Store
 	composeProjects            *corecompose.Store
@@ -308,6 +309,7 @@ func New(version string, options Options) (*Server, error) {
 		hashSetupPassword:         auth.HashPassword,
 		agents:                    agentRepository,
 		metrics:                   coremetrics.NewStore(),
+		commandQueueReady:         make(chan struct{}, 1),
 		countries:                 geolocation.New(),
 		history:                   &corehistory.Store{DB: store.DB, Reader: store.Reader()},
 		dashboardPreferences:      &dashboard.Repository{DB: store.DB, Now: options.Now},

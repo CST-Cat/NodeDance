@@ -245,17 +245,11 @@ func (s *Store) Accept(identity Identity, connectionGeneration, metricsSequence 
 	}
 
 	enrichReport(identity, connectionGeneration, report, receivedAt, previous, exists)
-	var merged protocol.MetricsSnapshot
 	elapsedSincePrevious := time.Duration(0)
 	if exists {
-		elapsedSincePrevious = receivedAt.Sub(previous.ReceivedAt)
-		if elapsedSincePrevious < 0 {
-			elapsedSincePrevious = 0
-		}
-		merged = mergeSnapshot(previous.Metrics, *report, elapsedSincePrevious)
-	} else {
-		merged = cloneSnapshot(*report)
+		elapsedSincePrevious = max(0, receivedAt.Sub(previous.ReceivedAt))
 	}
+	merged := mergeSnapshot(previous.Metrics, *report, elapsedSincePrevious)
 
 	bootID := previous.BootID
 	previousBootID := previous.PreviousBootID
@@ -302,7 +296,7 @@ func (s *Store) SnapshotAt(nodeID string, lease *Lease, now time.Time) (View, bo
 	}
 	s.mu.RUnlock()
 
-	record = cloneRecord(record)
+	record.Metrics = mergeSnapshot(protocol.MetricsSnapshot{}, record.Metrics, 0)
 	serverTime := now.UTC()
 	var validUntil time.Time
 	var activeGeneration uint64
@@ -349,50 +343,6 @@ func validIdentity(identity Identity) bool {
 		strings.TrimSpace(identity.NodeID) == identity.NodeID && identity.NodeID != "" && len(identity.NodeID) <= 128
 }
 
-func cloneRecord(in Record) Record {
-	out := in
-	out.Metrics = cloneSnapshot(in.Metrics)
-	return out
-}
-
-func cloneSnapshot(in protocol.MetricsSnapshot) protocol.MetricsSnapshot {
-	out := in
-	out.Host = cloneHost(in.Host)
-	out.System.Hostname = cloneMetric(in.System.Hostname)
-	out.System.OS = cloneMetric(in.System.OS)
-	out.System.Architecture = cloneMetric(in.System.Architecture)
-	out.System.Platform = cloneMetric(in.System.Platform)
-	out.System.PlatformFamily = cloneMetric(in.System.PlatformFamily)
-	out.System.PlatformVersion = cloneMetric(in.System.PlatformVersion)
-	out.System.KernelVersion = cloneMetric(in.System.KernelVersion)
-	out.CPU.UsagePercent = cloneMetric(in.CPU.UsagePercent)
-	out.CPU.LogicalCores = cloneMetric(in.CPU.LogicalCores)
-	out.Memory = cloneMetric(in.Memory)
-	out.Network.Summary = cloneMetric(in.Network.Summary)
-	out.Network.Interfaces = make([]protocol.MetricsInterface, 0, len(in.Network.Interfaces))
-	for _, iface := range in.Network.Interfaces {
-		copyIface := iface
-		copyIface.Rate = cloneMetric(iface.Rate)
-		if iface.Up != nil {
-			up := *iface.Up
-			copyIface.Up = &up
-		}
-		out.Network.Interfaces = append(out.Network.Interfaces, copyIface)
-	}
-	out.Disk.Mounts = make([]protocol.MetricsMount, 0, len(in.Disk.Mounts))
-	for _, mount := range in.Disk.Mounts {
-		copyMount := mount
-		copyMount.Usage = cloneMetric(mount.Usage)
-		out.Disk.Mounts = append(out.Disk.Mounts, copyMount)
-	}
-	out.Uptime = cloneMetric(in.Uptime)
-	if in.Uptime.Value != nil && in.Uptime.Value.BootTimeUnix != nil && out.Uptime.Value != nil {
-		bootTime := *in.Uptime.Value.BootTimeUnix
-		out.Uptime.Value.BootTimeUnix = &bootTime
-	}
-	return out
-}
-
 func cloneMetric[T any](in protocol.Metric[T]) protocol.Metric[T] {
 	out := in
 	if in.Value != nil {
@@ -425,15 +375,11 @@ func mergeSnapshot(previous, incoming protocol.MetricsSnapshot, elapsed time.Dur
 }
 
 func mergeMetric[T any](previous, incoming protocol.Metric[T], elapsed time.Duration) protocol.Metric[T] {
-	if incoming.Status == protocol.MetricKnown {
-		return cloneMetric(incoming)
-	}
 	if (incoming.Status == protocol.MetricUnknown || incoming.Status == protocol.MetricError) && previous.Value != nil {
-		out := cloneMetric(previous)
-		out.Status = protocol.MetricStale
-		out.Reason = incoming.Reason
-		out.SampleAgeMillis = addSampleAge(out.SampleAgeMillis, elapsed)
-		return out
+		previous.Status = protocol.MetricStale
+		previous.Reason = incoming.Reason
+		previous.SampleAgeMillis = addSampleAge(previous.SampleAgeMillis, elapsed)
+		return cloneMetric(previous)
 	}
 	return cloneMetric(incoming)
 }
@@ -463,15 +409,8 @@ func mergeNetwork(previous, incoming protocol.MetricsNetwork, elapsed time.Durat
 	out.Interfaces = make([]protocol.MetricsInterface, 0, len(incoming.Interfaces))
 	for _, iface := range incoming.Interfaces {
 		copyInterface := iface
-		if old, exists := previousByName[iface.Name]; exists {
-			copyInterface.Rate = mergeMetric(old.Rate, iface.Rate, elapsed)
-		} else {
-			copyInterface.Rate = cloneMetric(iface.Rate)
-		}
-		if iface.Up != nil {
-			up := *iface.Up
-			copyInterface.Up = &up
-		}
+		copyInterface.Rate = mergeMetric(previousByName[iface.Name].Rate, iface.Rate, elapsed)
+		copyInterface.Up = copyValue(iface.Up)
 		out.Interfaces = append(out.Interfaces, copyInterface)
 	}
 	return out
@@ -497,25 +436,21 @@ func mergeDisk(previous, incoming protocol.MetricsDisk, elapsed time.Duration) p
 		return out
 	}
 	out := incoming
-	previousByKey := make(map[string]protocol.MetricsMount, len(previous.Mounts))
+	previousByKey := make(map[[3]string]protocol.MetricsMount, len(previous.Mounts))
 	for _, mount := range previous.Mounts {
 		previousByKey[mountKey(mount)] = mount
 	}
 	out.Mounts = make([]protocol.MetricsMount, 0, len(incoming.Mounts))
 	for _, mount := range incoming.Mounts {
 		copyMount := mount
-		if old, exists := previousByKey[mountKey(mount)]; exists {
-			copyMount.Usage = mergeMetric(old.Usage, mount.Usage, elapsed)
-		} else {
-			copyMount.Usage = cloneMetric(mount.Usage)
-		}
+		copyMount.Usage = mergeMetric(previousByKey[mountKey(mount)].Usage, mount.Usage, elapsed)
 		out.Mounts = append(out.Mounts, copyMount)
 	}
 	return out
 }
 
-func mountKey(mount protocol.MetricsMount) string {
-	return mount.Device + "\x00" + mount.Mountpoint + "\x00" + mount.Filesystem
+func mountKey(mount protocol.MetricsMount) [3]string {
+	return [3]string{mount.Device, mount.Mountpoint, mount.Filesystem}
 }
 
 func markSnapshotStale(snapshot *protocol.MetricsSnapshot, reason string) {

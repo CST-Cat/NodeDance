@@ -53,8 +53,8 @@ rsync-bundle:
 
 build: frontend rsync-bundle
 	mkdir -p "$(BUILD_DIR)"
-	go build -buildvcs=false -trimpath -ldflags "-X main.version=$(CORE_VERSION)" -o "$(BUILD_DIR)/nodedance" ./cmd/nodedance
-	go build -buildvcs=false -trimpath -ldflags "-X main.version=$(AGENT_VERSION)" -o "$(BUILD_DIR)/nodedance-agent" ./cmd/nodedance-agent
+	go build -buildvcs=false -trimpath -ldflags "-s -w -X main.version=$(CORE_VERSION)" -o "$(BUILD_DIR)/nodedance" ./cmd/nodedance
+	go build -buildvcs=false -trimpath -ldflags "-s -w -X main.version=$(AGENT_VERSION)" -o "$(BUILD_DIR)/nodedance-agent" ./cmd/nodedance-agent
 
 install:
 	@test -x .build/nodedance || { printf '%s\n' 'run make build before make install' >&2; exit 1; }

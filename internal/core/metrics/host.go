@@ -5,28 +5,43 @@ import (
 	"time"
 )
 
-func cloneHost(h *protocol.MetricsHost) *protocol.MetricsHost {
-	if h == nil {
+func copyValue[T any](p *T) *T {
+	if p == nil {
 		return nil
 	}
-	out := *h
-	out.Observability = protocol.CloneObservability(h.Observability)
-	if h.DiskIO != nil {
-		value := cloneMetric(*h.DiskIO)
-		out.DiskIO = &value
+	v := *p
+	return &v
+}
+func mergeHost(p, n *protocol.MetricsHost, e time.Duration) *protocol.MetricsHost {
+	if n == nil {
+		return nil
 	}
-	out.Swap = cloneMetric(h.Swap)
-	out.Load = cloneMetric(h.Load)
-	out.Processes = cloneMetric(h.Processes)
-	out.Sockets = cloneMetric(h.Sockets)
-	out.CPU = cloneMetric(h.CPU)
-	out.Virtualization = cloneMetric(h.Virtualization)
-	out.Memory = cloneMetric(h.Memory)
-	out.Addresses = cloneMetric(h.Addresses)
-	out.PublicIPv4 = cloneMetric(h.PublicIPv4)
-	out.PublicIPv6 = cloneMetric(h.PublicIPv6)
-	out.GPUs = cloneMetric(h.GPUs)
-	out.Traffic = cloneMetric(h.Traffic)
+	if p == nil {
+		p = &protocol.MetricsHost{}
+	}
+	out := *n
+	out.Observability = protocol.CloneObservability(n.Observability)
+	if n.DiskIO != nil {
+		if p.DiskIO != nil {
+			value := mergeMetric(*p.DiskIO, *n.DiskIO, e)
+			out.DiskIO = &value
+		} else {
+			value := cloneMetric(*n.DiskIO)
+			out.DiskIO = &value
+		}
+	}
+	out.Swap = mergeMetric(p.Swap, out.Swap, e)
+	out.Load = mergeMetric(p.Load, out.Load, e)
+	out.Processes = mergeMetric(p.Processes, out.Processes, e)
+	out.Sockets = mergeMetric(p.Sockets, out.Sockets, e)
+	out.CPU = mergeMetric(p.CPU, out.CPU, e)
+	out.Virtualization = mergeMetric(p.Virtualization, out.Virtualization, e)
+	out.Memory = mergeMetric(p.Memory, out.Memory, e)
+	out.Addresses = mergeMetric(p.Addresses, out.Addresses, e)
+	out.PublicIPv4 = mergeMetric(p.PublicIPv4, out.PublicIPv4, e)
+	out.PublicIPv6 = mergeMetric(p.PublicIPv6, out.PublicIPv6, e)
+	out.GPUs = mergeMetric(p.GPUs, out.GPUs, e)
+	out.Traffic = mergeMetric(p.Traffic, out.Traffic, e)
 	if out.Addresses.Value != nil {
 		a := append([]protocol.HostAddress{}, (*out.Addresses.Value)...)
 		out.Addresses.Value = &a
@@ -42,37 +57,6 @@ func cloneHost(h *protocol.MetricsHost) *protocol.MetricsHost {
 		out.GPUs.Value = &g
 	}
 	return &out
-}
-func copyValue[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-func mergeHost(p, n *protocol.MetricsHost, e time.Duration) *protocol.MetricsHost {
-	if p == nil || n == nil {
-		return cloneHost(n)
-	}
-	host := *n
-	out := &host
-	if p.DiskIO != nil && out.DiskIO != nil {
-		value := mergeMetric(*p.DiskIO, *out.DiskIO, e)
-		out.DiskIO = &value
-	}
-	out.Swap = mergeMetric(p.Swap, out.Swap, e)
-	out.Load = mergeMetric(p.Load, out.Load, e)
-	out.Processes = mergeMetric(p.Processes, out.Processes, e)
-	out.Sockets = mergeMetric(p.Sockets, out.Sockets, e)
-	out.CPU = mergeMetric(p.CPU, out.CPU, e)
-	out.Virtualization = mergeMetric(p.Virtualization, out.Virtualization, e)
-	out.Memory = mergeMetric(p.Memory, out.Memory, e)
-	out.Addresses = mergeMetric(p.Addresses, out.Addresses, e)
-	out.PublicIPv4 = mergeMetric(p.PublicIPv4, out.PublicIPv4, e)
-	out.PublicIPv6 = mergeMetric(p.PublicIPv6, out.PublicIPv6, e)
-	out.GPUs = mergeMetric(p.GPUs, out.GPUs, e)
-	out.Traffic = mergeMetric(p.Traffic, out.Traffic, e)
-	return cloneHost(out)
 }
 func staleHost(h *protocol.MetricsHost, r string) {
 	if h == nil {
