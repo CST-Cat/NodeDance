@@ -72,7 +72,7 @@ func readHTTPAgentFrame(w http.ResponseWriter, r *http.Request) (protocol.Envelo
 		return protocol.Envelope{}, [32]byte{}, errors.New("invalid Agent frame size")
 	}
 	defer clear(b)
-	envelope, err := decodeAgentEnvelope(b)
+	envelope, err := protocol.DecodeEnvelope(b)
 	if err != nil {
 		return protocol.Envelope{}, [32]byte{}, err
 	}

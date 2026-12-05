@@ -1,11 +1,32 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),crypto=require('node:crypto')
+const http=require('node:http')
 const {request}=require('playwright')
 const {startCore,signIn,eventually,sqlite,holdSQLiteWriter}=require('./core-fixture.cjs'),protocolAgent=require('./protocol-agent.cjs')
+
+function negotiateDeflate(base, credential, offer) {
+ return new Promise((resolve,reject)=>{
+  const headers={Authorization:'Bearer '+credential,Connection:'Upgrade',Upgrade:'websocket',
+   'Sec-WebSocket-Key':crypto.randomBytes(16).toString('base64'),'Sec-WebSocket-Version':'13'}
+  if(offer)headers['Sec-WebSocket-Extensions']=offer
+  const socketRequest=http.get(base+'/ws/v1/agent',{headers,timeout:5000})
+  socketRequest.on('timeout',()=>socketRequest.destroy(new Error('Agent WebSocket negotiation timed out')))
+  socketRequest.on('error',reject)
+  socketRequest.on('response',response=>{response.resume();reject(new Error('Agent WebSocket negotiation returned '+response.statusCode))})
+  socketRequest.on('upgrade',(response,socket)=>{
+   socket.destroy()
+   resolve(response.headers['sec-websocket-extensions']?.split(';').map(part=>part.trim()).sort()??[])
+  })
+ })
+}
+
 module.exports=async function agentChannel(){
  const core=await startCore();let session,agent,other
  try{
   session=await signIn(core.base,core.credentials())
   agent=await protocolAgent({session,displayName:'Channel boundary fixture'});await agent.open();await agent.report({cpuPercent:37})
+  assert.deepEqual(await negotiateDeflate(core.base,agent.credential),[])
+  assert.deepEqual(await negotiateDeflate(core.base,agent.credential,'permessage-deflate'),['permessage-deflate','server_no_context_takeover'])
+  assert.deepEqual(await negotiateDeflate(core.base,agent.credential,'permessage-deflate; client_no_context_takeover'),['client_no_context_takeover','permessage-deflate','server_no_context_takeover'])
   const metrics=async()=>(await(await session.call('nodes.metrics',{parameters:{nodeId:agent.nodeId}})).json())
   const accepted=await eventually(async()=>{const value=await metrics();return value.metrics?.cpu?.usagePercent?.value===37&&value},'Accepted sample was not published')
   const rejected=async(label,options)=>{
@@ -71,6 +92,19 @@ module.exports=async function agentChannel(){
    const again=await session.call('agents.revoke',{parameters:{agentId:agent.agentId},data:{}});assert.equal(again.status(),409)
    const nodes=(await(await session.call('nodes.list')).json()).nodes;assert.equal(nodes.find(node=>node.nodeId===agent.nodeId).status,'revoked')
    await other.report({cpuPercent:23});assert.equal((await(await session.call('nodes.metrics',{parameters:{nodeId:other.nodeId}})).json()).metrics.cpu.usagePercent.value,23,'Revoking one Agent leaves other Agents connected')
+   const liveCapabilities=()=>JSON.parse(sqlite(core.database,'SELECT capabilities_json FROM nodes WHERE id=?',[other.nodeId])[0][0])
+   const capabilityReport=async payload=>{
+    other.sequence++
+    assert.equal((await other.post({type:'heartbeat',sequence:other.sequence,payload})).status(),204)
+    return other.receiveType('heartbeat_ack')
+   }
+   const declared=liveCapabilities()
+   assert.equal((await capabilityReport({})).sequence,other.sequence)
+   assert.deepEqual(liveCapabilities(),declared)
+   assert.equal((await capabilityReport({capabilities:[]})).sequence,other.sequence)
+   assert.deepEqual(liveCapabilities(),[])
+   assert.equal((await capabilityReport({capabilities:declared})).closed,true)
+   assert.deepEqual(liveCapabilities(),[])
   }finally{await stranger.dispose()}
   console.log('agent-channel-regressions passed.')
  }finally{

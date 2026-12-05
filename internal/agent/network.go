@@ -13,7 +13,7 @@ import (
 
 func agentCompression(enabled bool) websocket.CompressionMode {
 	if enabled {
-		return websocket.CompressionNoContextTakeover
+		return websocket.CompressionContextTakeover
 	}
 	return websocket.CompressionDisabled
 }

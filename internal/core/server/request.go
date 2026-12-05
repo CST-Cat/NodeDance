@@ -1,14 +1,13 @@
 package server
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 
 	"github.com/CST-Cat/NodeDance/internal/control"
+	"github.com/CST-Cat/NodeDance/internal/protocol"
 )
 
 const maxJSONRequest = 16 * 1024
@@ -41,21 +40,9 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 			return false
 		}
 	}
-	if err := decodeSingleJSON(raw, target); err != nil {
+	if err := protocol.DecodeJSON(raw, target); err != nil {
 		http.Error(w, "invalid request", http.StatusBadRequest)
 		return false
 	}
 	return true
-}
-
-func decodeSingleJSON(raw []byte, target any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
-		return errors.New("trailing JSON data")
-	}
-	return nil
 }

@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CST-Cat/NodeDance/internal/core/agents"
@@ -34,9 +36,8 @@ type agentConnection struct {
 	nodeID                   string
 	remoteAddr               string
 	generation               uint64
-	capabilityMu             sync.RWMutex
-	negotiatedCapabilities   map[string]struct{}
-	activeCapabilities       map[string]struct{}
+	negotiatedCapabilities   map[string]uint32
+	activeCapabilities       atomic.Uint32
 	imageResponseMu          sync.Mutex
 	imageResponses           map[string]imageResponseWaiter
 	taskSignal               chan struct{}
@@ -80,37 +81,22 @@ type imageResponseWaiter struct {
 }
 
 func (c *agentConnection) setCapabilities(capabilities []string) {
-	set := make(map[string]struct{}, len(capabilities))
-	for _, capability := range capabilities {
-		set[capability] = struct{}{}
+	c.negotiatedCapabilities = make(map[string]uint32, len(capabilities))
+	var active uint32
+	for index, capability := range capabilities {
+		bit := uint32(1) << index
+		c.negotiatedCapabilities[capability] = bit
+		active |= bit
 	}
-	c.capabilityMu.Lock()
-	c.negotiatedCapabilities = set
-	c.activeCapabilities = make(map[string]struct{}, len(set))
-	for capability := range set {
-		c.activeCapabilities[capability] = struct{}{}
-	}
-	c.capabilityMu.Unlock()
+	c.activeCapabilities.Store(active)
 }
 
 func (c *agentConnection) capabilityEnabled(capability string) bool {
-	if c == nil {
-		return false
-	}
-	c.capabilityMu.RLock()
-	_, enabled := c.activeCapabilities[capability]
-	c.capabilityMu.RUnlock()
-	return enabled
+	return c != nil && c.activeCapabilities.Load()&c.negotiatedCapabilities[capability] != 0
 }
 
 func (c *agentConnection) capabilityNegotiated(capability string) bool {
-	if c == nil {
-		return false
-	}
-	c.capabilityMu.RLock()
-	_, negotiated := c.negotiatedCapabilities[capability]
-	c.capabilityMu.RUnlock()
-	return negotiated
+	return c != nil && c.negotiatedCapabilities[capability] != 0
 }
 
 func (c *agentConnection) failComposeWaiters(errorCode string) {
@@ -147,38 +133,34 @@ func (c *agentConnection) failImageWaiters(errorCode string) {
 	}
 }
 
-func (c *agentConnection) applyCapabilityReport(capabilities []string) error {
+func (c *agentConnection) applyCapabilityReport(capabilities []string) (uint32, error) {
 	if capabilities == nil {
-		return nil
+		return 0, nil
 	}
 	if len(capabilities) > 32 {
-		return errors.New("Agent capability report exceeds protocol limit")
+		return 0, errors.New("Agent capability report exceeds protocol limit")
 	}
-	reported := make(map[string]struct{}, len(capabilities))
+	var reported uint32
 	for _, capability := range capabilities {
-		if !knownAgentCapability(capability) {
-			return errors.New("Agent reported an unknown capability")
+		bit := c.negotiatedCapabilities[capability]
+		if bit == 0 {
+			return 0, errors.New("Agent reported a capability that was not negotiated")
 		}
-		if _, duplicate := reported[capability]; duplicate {
-			return errors.New("Agent reported a duplicate capability")
+		if reported&bit != 0 {
+			return 0, errors.New("Agent reported a duplicate capability")
 		}
-		reported[capability] = struct{}{}
+		reported |= bit
 	}
-	c.capabilityMu.Lock()
-	defer c.capabilityMu.Unlock()
-	for capability := range reported {
-		if _, negotiated := c.negotiatedCapabilities[capability]; !negotiated {
-			return errors.New("Agent reported a capability that was not negotiated")
-		}
-		if _, active := c.activeCapabilities[capability]; !active {
-			return errors.New("Agent capability report attempted to re-enable a capability")
-		}
+	active := c.activeCapabilities.Load()
+	if reported&^active != 0 {
+		return 0, errors.New("Agent capability report attempted to re-enable a capability")
 	}
-	c.activeCapabilities = reported
-	return nil
+	removed := active &^ reported
+	if removed != 0 {
+		c.activeCapabilities.Store(reported)
+	}
+	return removed, nil
 }
-
-func knownAgentCapability(capability string) bool { return protocol.KnownCapability(capability) }
 
 type coreAgentChannel interface {
 	readFrame(context.Context) agentRead
@@ -204,7 +186,7 @@ func (c websocketAgentChannel) readFrame(ctx context.Context) agentRead {
 	if messageType != websocket.MessageText {
 		return agentRead{invalid: websocket.StatusUnsupportedData}
 	}
-	envelope, err := decodeAgentEnvelope(raw)
+	envelope, err := protocol.DecodeEnvelope(raw)
 	if err != nil {
 		return agentRead{invalid: websocket.StatusInvalidFramePayloadData}
 	}
@@ -461,6 +443,30 @@ func (s *Server) installAgentConnection(connection *agentConnection) bool {
 	return true
 }
 
+func acceptAgentWebSocket(w http.ResponseWriter, r *http.Request) (*websocket.Conn, error) {
+	const extensions = "Sec-WebSocket-Extensions"
+	const noServerContext = "server_no_context_takeover"
+	var offers []string
+	for _, value := range r.Header.Values(extensions) {
+		for offer := range strings.SplitSeq(value, ",") {
+			fields := strings.Split(offer, ";")
+			if strings.TrimSpace(fields[0]) == "permessage-deflate" && !slices.ContainsFunc(fields[1:], func(field string) bool {
+				return strings.TrimSpace(field) == noServerContext
+			}) {
+				offer += "; " + noServerContext
+			}
+			offers = append(offers, offer)
+		}
+	}
+	if len(offers) != 0 {
+		request := *r
+		request.Header = r.Header.Clone()
+		request.Header[http.CanonicalHeaderKey(extensions)] = offers
+		r = &request
+	}
+	return websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionContextTakeover})
+}
+
 func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request, releaseRequest func()) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -490,7 +496,7 @@ func (s *Server) handleAgentWebSocket(w http.ResponseWriter, r *http.Request, re
 	}
 	defer s.releaseAgentChannel()
 	remoteAddr := s.effectiveRemoteAddr(r)
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{CompressionMode: websocket.CompressionNoContextTakeover})
+	conn, err := acceptAgentWebSocket(w, r)
 	if err != nil {
 		return
 	}
@@ -691,16 +697,13 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 					s.closeAgentProtocol(connection.conn, websocket.StatusPolicyViolation, "invalid Agent heartbeat")
 					return
 				}
-				dockerWasEnabled := connection.capabilityEnabled(protocol.CapabilityDocker)
-				streamsWereEnabled := connection.capabilityEnabled(protocol.CapabilityContainerStreams)
-				filesWereEnabled := connection.capabilityEnabled(protocol.CapabilityFiles)
-				terminalWasEnabled := connection.capabilityEnabled(protocol.CapabilityTerminal)
-				composeWasEnabled := connection.capabilityEnabled(protocol.CapabilityCompose)
-				imagesWereEnabled := connection.capabilityEnabled(protocol.CapabilityImages)
-				probesWereEnabled := connection.capabilityEnabled(protocol.CapabilityProbes)
-				if err := connection.applyCapabilityReport(heartbeat.Capabilities); err != nil {
+				removed, err := connection.applyCapabilityReport(heartbeat.Capabilities)
+				if err != nil {
 					s.closeAgentProtocol(connection.conn, websocket.StatusPolicyViolation, "invalid Agent capability update")
 					return
+				}
+				if removed == 0 {
+					heartbeat.Capabilities = nil
 				}
 				acceptedAt, err := s.agents.AcceptHeartbeat(ctx, identity, connection.generation, envelope.Sequence, s.agentOfflineTimeout, heartbeat.Capabilities)
 				if errors.Is(err, agents.ErrStaleConnection) {
@@ -712,36 +715,37 @@ func (s *Server) runAgentConnection(ctx context.Context, connection *agentConnec
 					s.closeAgentProtocol(connection.conn, websocket.StatusInternalError, "could not record Agent heartbeat")
 					return
 				}
-				if dockerWasEnabled && !connection.capabilityEnabled(protocol.CapabilityDocker) && cancelDockerWorker != nil {
-					cancelDockerWorker()
-					if dockerWorkerDone != nil {
-						<-dockerWorkerDone
+				if removed != 0 {
+					lost := func(capability string) bool { return removed&connection.negotiatedCapabilities[capability] != 0 }
+					if lost(protocol.CapabilityDocker) {
+						if cancelDockerWorker != nil {
+							cancelDockerWorker()
+							<-dockerWorkerDone
+						}
+						if err := s.markDockerUnavailable(ctx, identity.NodeID, "docker_capability_unavailable"); err != nil {
+							log.Printf("Agent Docker capability became unavailable for node %s: %v", identity.NodeID, err)
+						}
 					}
-				}
-				if dockerWasEnabled && !connection.capabilityEnabled(protocol.CapabilityDocker) {
-					if err := s.markDockerUnavailable(ctx, identity.NodeID, "docker_capability_unavailable"); err != nil {
-						log.Printf("Agent Docker capability became unavailable for node %s: %v", identity.NodeID, err)
+					if lost(protocol.CapabilityContainerStreams) {
+						connection.closeBrowserStreams()
 					}
-				}
-				if streamsWereEnabled && !connection.capabilityEnabled(protocol.CapabilityContainerStreams) {
-					connection.closeBrowserStreams()
-				}
-				if filesWereEnabled && !connection.capabilityEnabled(protocol.CapabilityFiles) {
-					connection.closeFileTransfersWithError(errors.New("Agent file capability became unavailable"))
-				}
-				if composeWasEnabled && !connection.capabilityEnabled(protocol.CapabilityCompose) {
-					connection.failComposeWaiters("capability_unavailable")
-				}
-				if imagesWereEnabled && !connection.capabilityEnabled(protocol.CapabilityImages) {
-					connection.failImageWaiters("capability_unavailable")
-				}
-				if probesWereEnabled && !connection.capabilityEnabled(protocol.CapabilityProbes) && s.probes != nil {
-					if err := s.probes.MarkNodeUnknown(ctx, identity.NodeID, acceptedAt); err != nil {
-						log.Printf("Agent probe capability became unavailable for node %s: %v", identity.NodeID, err)
+					if lost(protocol.CapabilityFiles) {
+						connection.closeFileTransfersWithError(errors.New("Agent file capability became unavailable"))
 					}
-				}
-				if terminalWasEnabled && !connection.capabilityEnabled(protocol.CapabilityTerminal) && s.terminals != nil {
-					s.terminals.closeAgent(s, identity.AgentID, connection.generation, "Agent terminal capability became unavailable")
+					if lost(protocol.CapabilityCompose) {
+						connection.failComposeWaiters("capability_unavailable")
+					}
+					if lost(protocol.CapabilityImages) {
+						connection.failImageWaiters("capability_unavailable")
+					}
+					if lost(protocol.CapabilityProbes) && s.probes != nil {
+						if err := s.probes.MarkNodeUnknown(ctx, identity.NodeID, acceptedAt); err != nil {
+							log.Printf("Agent probe capability became unavailable for node %s: %v", identity.NodeID, err)
+						}
+					}
+					if lost(protocol.CapabilityTerminal) && s.terminals != nil {
+						s.terminals.closeAgent(s, identity.AgentID, connection.generation, "Agent terminal capability became unavailable")
+					}
 				}
 				connection.noteHeartbeat(acceptedAt)
 				s.metrics.Notify(identity.NodeID)
@@ -1012,20 +1016,11 @@ func (s *Server) rejectAgentFrame(ctx context.Context, conn coreAgentChannel, in
 	s.closeAgentProtocol(conn, invalid, "invalid Agent "+subject)
 }
 
-func decodeAgentEnvelope(raw []byte) (protocol.Envelope, error) {
-	var envelope protocol.Envelope
-	err := decodeAgentPayloadLimit(raw, &envelope, protocol.MaxMessageBytes)
-	return envelope, err
-}
-
 func decodeAgentPayload(raw json.RawMessage, target any) error {
-	return decodeAgentPayloadLimit(raw, target, 64*1024)
+	return protocol.DecodePayload(raw, target, 64*1024)
 }
 func decodeAgentPayloadLimit(raw json.RawMessage, target any, limit int) error {
-	if len(raw) == 0 || len(raw) > limit {
-		return errors.New("Agent payload length is invalid")
-	}
-	return decodeSingleJSON(raw, target)
+	return protocol.DecodePayload(raw, target, limit)
 }
 
 func marshalAgentPayload(value any) json.RawMessage {
@@ -1058,12 +1053,8 @@ func validHello(hello protocol.Hello) bool {
 	return true
 }
 
-func negotiateCapabilities(reported []string) []string {
-	return protocol.NegotiateCapabilities(reported)
-}
-
 func (s *Server) negotiateCapabilitiesForNode(nodeID string, reported []string) []string {
-	capabilities := negotiateCapabilities(reported)
+	capabilities := protocol.NegotiateCapabilities(reported)
 	if s == nil || s.dockerRestoreUnavailableReason(nodeID) == "" {
 		return capabilities
 	}

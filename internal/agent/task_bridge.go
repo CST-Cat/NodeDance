@@ -259,7 +259,7 @@ func runTaskBridgeSession(ctx context.Context, writer *socketEnvelopeWriter, run
 				}
 			case protocol.TypeTaskDispatch:
 				var dispatch protocol.TaskDispatch
-				decodeErr := decodeSocketPayloadLimit(envelope.Payload, &dispatch, protocol.MaxTaskPayloadBytes)
+				decodeErr := protocol.DecodePayload(envelope.Payload, &dispatch, protocol.MaxTaskPayloadBytes)
 				clear(envelope.Payload)
 				if decodeErr != nil {
 					wipeRegistryCredentials(dispatch.RegistryAuth)

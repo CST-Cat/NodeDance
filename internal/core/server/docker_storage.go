@@ -144,7 +144,7 @@ func loadDockerNodes(ctx context.Context, db *sql.DB) ([]coredocker.PersistedNod
 		}
 		if healthRaw.Valid {
 			var health protocol.DockerHealth
-			if err := decodeSingleJSON([]byte(healthRaw.String), &health); err != nil {
+			if err := protocol.DecodeJSON([]byte(healthRaw.String), &health); err != nil {
 				return nil, fmt.Errorf("decode persisted Docker health: %w", err)
 			}
 			saved.Health = &health
@@ -171,7 +171,7 @@ func loadDockerNodes(ctx context.Context, db *sql.DB) ([]coredocker.PersistedNod
 			return nil, errors.New("Docker inventory references missing node state")
 		}
 		var record coredocker.ContainerRecord
-		if err := decodeSingleJSON(raw, &record); err != nil {
+		if err := protocol.DecodeJSON(raw, &record); err != nil {
 			return nil, fmt.Errorf("decode persisted Docker container: %w", err)
 		}
 		if record.Container.ID != containerID {

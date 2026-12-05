@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -223,7 +223,10 @@ func runConnection(ctx context.Context, configPath string, config Config, versio
 	client := agentHTTPClient(tlsConfig, settings)
 	var conn protocol.AgentChannel
 	if settings.Transport != "http" {
-		conn, _, err = websocket.Dial(dialCtx, websocketURL, &websocket.DialOptions{HTTPClient: client, CompressionMode: agentCompression(settings.Compression), HTTPHeader: http.Header{"Authorization": []string{"Bearer " + credential}}})
+		conn, _, err = websocket.Dial(dialCtx, websocketURL, &websocket.DialOptions{
+			HTTPClient: client, HTTPHeader: http.Header{"Authorization": []string{"Bearer " + credential}},
+			CompressionMode: agentCompression(settings.Compression), CompressionThreshold: 512,
+		})
 	}
 	cancelDial()
 	if settings.Transport == "http" || err != nil && settings.Transport == "auto" {
@@ -294,7 +297,7 @@ func runConnection(ctx context.Context, configPath string, config Config, versio
 	if messageType != websocket.MessageText {
 		return errors.New("Core returned a non-text welcome")
 	}
-	envelope, err := decodeSocketEnvelope(raw)
+	envelope, err := protocol.DecodeEnvelope(raw)
 	if err != nil || envelope.Version != protocol.CurrentVersion || envelope.Type != protocol.TypeWelcome || envelope.Generation == 0 {
 		return errors.New("Core welcome is invalid")
 	}
@@ -331,14 +334,14 @@ func runConnection(ctx context.Context, configPath string, config Config, versio
 	if welcome.CredentialRotationDone {
 		return errReconnectAfterRotation
 	}
-	if !containsCapability(welcome.Capabilities, protocol.CapabilityMetrics) {
+	if !slices.Contains(welcome.Capabilities, protocol.CapabilityMetrics) {
 		metricUpdates = nil
 	}
-	if !containsCapability(welcome.Capabilities, protocol.CapabilityContainerStreams) && streamBridge != nil {
+	if !slices.Contains(welcome.Capabilities, protocol.CapabilityContainerStreams) && streamBridge != nil {
 		_ = streamBridge.Close()
 		streamBridge = nil
 	}
-	if !containsCapability(welcome.Capabilities, protocol.CapabilityFiles) {
+	if !slices.Contains(welcome.Capabilities, protocol.CapabilityFiles) {
 		fileService = nil
 	}
 	return runHeartbeatLoop(connectionCtx, conn, reads, welcome.Generation, configPath, metricUpdates, sharedDocker,
@@ -351,15 +354,15 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 	hostSlots := make(chan struct{}, 8)
 	updateSlots := make(chan struct{}, 2)
 	activeCapabilities := append([]string(nil), negotiatedCapabilities...)
-	dockerEnabled := containsCapability(activeCapabilities, protocol.CapabilityDocker)
-	taskBridgeEnabled := containsCapability(activeCapabilities, protocol.CapabilityTaskBridge)
-	imagesEnabled := containsCapability(activeCapabilities, protocol.CapabilityImages)
-	streamBridgeEnabled := containsCapability(activeCapabilities, protocol.CapabilityContainerStreams)
-	composeBridgeEnabled := containsCapability(activeCapabilities, protocol.CapabilityCompose)
-	terminalEnabled := containsCapability(activeCapabilities, protocol.CapabilityTerminal)
+	dockerEnabled := slices.Contains(activeCapabilities, protocol.CapabilityDocker)
+	taskBridgeEnabled := slices.Contains(activeCapabilities, protocol.CapabilityTaskBridge)
+	imagesEnabled := slices.Contains(activeCapabilities, protocol.CapabilityImages)
+	streamBridgeEnabled := slices.Contains(activeCapabilities, protocol.CapabilityContainerStreams)
+	composeBridgeEnabled := slices.Contains(activeCapabilities, protocol.CapabilityCompose)
+	terminalEnabled := slices.Contains(activeCapabilities, protocol.CapabilityTerminal)
 	remoteDisabled := hostManager != nil && hostManager.Settings().DisableRemoteControl
-	probesEnabled := containsCapability(activeCapabilities, protocol.CapabilityProbes)
-	filesEnabled := containsCapability(activeCapabilities, protocol.CapabilityFiles)
+	probesEnabled := slices.Contains(activeCapabilities, protocol.CapabilityProbes)
+	filesEnabled := slices.Contains(activeCapabilities, protocol.CapabilityFiles)
 	ticker := time.NewTicker(time.Duration(protocol.HeartbeatIntervalSeconds) * time.Second)
 	defer ticker.Stop()
 	ackTimer := time.NewTimer(heartbeatAckTimeout)
@@ -371,12 +374,19 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 		}
 	}()
 	var sentSequence uint64
+	reportedCapabilities := negotiatedCapabilities
 	sendHeartbeat := func() error {
 		sentSequence++
-		capabilities := append([]string{}, activeCapabilities...)
 		envelope := protocol.Envelope{Version: protocol.CurrentVersion, Type: protocol.TypeHeartbeat,
-			Generation: generation, Sequence: sentSequence, Payload: encodePayload(protocol.Heartbeat{Capabilities: capabilities})}
-		return writer.send(ctx, envelope)
+			Generation: generation, Sequence: sentSequence, Payload: json.RawMessage("{}")}
+		if !slices.Equal(activeCapabilities, reportedCapabilities) {
+			envelope.Payload = encodePayload(protocol.Heartbeat{Capabilities: activeCapabilities})
+		}
+		if err := writer.send(ctx, envelope); err != nil {
+			return err
+		}
+		reportedCapabilities = activeCapabilities
+		return nil
 	}
 	degradeCapability := func(capability string, cancel context.CancelFunc, finished <-chan struct{}) error {
 		if cancel != nil {
@@ -729,7 +739,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 			if ctx.Err() != nil {
 				return nil
 			}
-			if dockerEnabled && containsCapability(activeCapabilities, protocol.CapabilityDocker) {
+			if dockerEnabled && slices.Contains(activeCapabilities, protocol.CapabilityDocker) {
 				if err := degradeCapability(protocol.CapabilityDocker, cancelDocker, dockerFinished); err != nil {
 					return errors.New("send Agent Docker capability downgrade failed")
 				}
@@ -797,7 +807,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 			if message.typeID != websocket.MessageText {
 				return errors.New("Core sent a non-text Agent frame")
 			}
-			envelope, err := decodeSocketEnvelope(message.data)
+			envelope, err := protocol.DecodeEnvelope(message.data)
 			if err != nil || envelope.Version != protocol.CurrentVersion || envelope.Generation != generation {
 				return errors.New("Core Agent frame is invalid")
 			}
@@ -825,7 +835,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				protocol.TypeTaskReconcile, protocol.TypeTaskReportAck, protocol.TypeTaskCancelRequest,
 				protocol.TypeContainerRebuildPlanRequest:
 				if taskMessages == nil {
-					if containsCapability(negotiatedCapabilities, protocol.CapabilityTaskBridge) {
+					if slices.Contains(negotiatedCapabilities, protocol.CapabilityTaskBridge) {
 						continue
 					}
 					return errors.New("Core sent task work without a negotiated task bridge")
@@ -841,7 +851,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				}
 			case protocol.TypeContainerStreamOpen, protocol.TypeContainerStreamClose:
 				if streamMessages == nil || envelope.Sequence != 0 || protocol.ValidateContainerStreamEnvelope(envelope, generation) != nil {
-					if streamMessages == nil && containsCapability(negotiatedCapabilities, protocol.CapabilityContainerStreams) {
+					if streamMessages == nil && slices.Contains(negotiatedCapabilities, protocol.CapabilityContainerStreams) {
 						continue
 					}
 					return errors.New("Core container stream request is invalid or was not negotiated")
@@ -857,7 +867,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 					}
 				}
 			case protocol.TypeHostRequest:
-				if hostManager == nil || !containsCapability(negotiatedCapabilities, protocol.CapabilityHost) || envelope.Sequence != 0 || envelope.RequestID == "" {
+				if hostManager == nil || !slices.Contains(negotiatedCapabilities, protocol.CapabilityHost) || envelope.Sequence != 0 || envelope.RequestID == "" {
 					return errors.New("invalid host request")
 				}
 				var req protocol.HostRequest
@@ -904,7 +914,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				}(envelope, request)
 			case protocol.TypeComposeRequest:
 				if composeMessages == nil || envelope.Sequence != 0 || envelope.RequestID == "" || envelope.Generation != generation {
-					if composeMessages == nil && containsCapability(negotiatedCapabilities, protocol.CapabilityCompose) {
+					if composeMessages == nil && slices.Contains(negotiatedCapabilities, protocol.CapabilityCompose) {
 						continue
 					}
 					return errors.New("Core Compose request is invalid or was not negotiated")
@@ -927,7 +937,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 			case protocol.TypeImageListRequest:
 				var request protocol.ImageListRequest
 				if imageMessages == nil {
-					if containsCapability(negotiatedCapabilities, protocol.CapabilityImages) {
+					if slices.Contains(negotiatedCapabilities, protocol.CapabilityImages) {
 						continue
 					}
 					return errors.New("Core image list request is invalid or was not negotiated")
@@ -946,7 +956,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				}
 			case protocol.TypeTerminalFrame:
 				if !terminalEnabled || terminalFrames == nil {
-					if containsCapability(negotiatedCapabilities, protocol.CapabilityTerminal) {
+					if slices.Contains(negotiatedCapabilities, protocol.CapabilityTerminal) {
 						continue
 					}
 					return errors.New("Core requested terminal without negotiated capability")
@@ -978,7 +988,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				}
 			case protocol.TypeFileRequest, protocol.TypeFileCancel, protocol.TypeFileRsyncRequest:
 				if fileMessages == nil || envelope.Sequence != 0 || len(envelope.Payload) == 0 || len(envelope.Payload) > protocol.MaxFileControlBytes {
-					if fileMessages == nil && containsCapability(negotiatedCapabilities, protocol.CapabilityFiles) {
+					if fileMessages == nil && slices.Contains(negotiatedCapabilities, protocol.CapabilityFiles) {
 						continue
 					}
 					return errors.New("Core file request is invalid or was not negotiated")
@@ -996,7 +1006,7 @@ func runHeartbeatLoop(ctx context.Context, conn protocol.AgentChannel, reads <-c
 				return errors.New("file bytes require a dedicated data connection")
 			case protocol.TypeProbeDispatch:
 				if probeMessages == nil || envelope.Sequence != 0 {
-					if probeMessages == nil && containsCapability(negotiatedCapabilities, protocol.CapabilityProbes) {
+					if probeMessages == nil && slices.Contains(negotiatedCapabilities, protocol.CapabilityProbes) {
 						continue
 					}
 					return errors.New("Core sent service probe work without a negotiated probe capability")
@@ -1069,7 +1079,7 @@ func prepareRotation(ctx context.Context, conn protocol.AgentChannel, reads <-ch
 			if message.typeID != websocket.MessageText {
 				return errors.New("Core sent a non-text rotation acknowledgement")
 			}
-			envelope, err := decodeSocketEnvelope(message.data)
+			envelope, err := protocol.DecodeEnvelope(message.data)
 			if err != nil || envelope.Version != protocol.CurrentVersion || envelope.Generation != generation {
 				return errors.New("Core rotation acknowledgement is invalid")
 			}
@@ -1116,15 +1126,6 @@ func writeSocketEnvelopeWithTimeout(ctx context.Context, conn protocol.AgentChan
 	return conn.Write(writeCtx, websocket.MessageText, data)
 }
 
-func containsCapability(capabilities []string, wanted string) bool {
-	for _, capability := range capabilities {
-		if capability == wanted {
-			return true
-		}
-	}
-	return false
-}
-
 func withoutCapability(capabilities []string, unwanted string) ([]string, bool) {
 	filtered := make([]string, 0, len(capabilities))
 	removed := false
@@ -1138,40 +1139,8 @@ func withoutCapability(capabilities []string, unwanted string) ([]string, bool) 
 	return filtered, removed
 }
 
-func decodeSocketEnvelope(raw []byte) (protocol.Envelope, error) {
-	var envelope protocol.Envelope
-	if len(raw) == 0 || len(raw) > protocol.MaxMessageBytes {
-		return envelope, errors.New("Agent protocol frame size is invalid")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&envelope); err != nil {
-		return envelope, err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return envelope, errors.New("Agent protocol frame has trailing data")
-	}
-	return envelope, nil
-}
-
 func decodeSocketPayload(raw json.RawMessage, target any) error {
-	return decodeSocketPayloadLimit(raw, target, 64*1024)
-}
-func decodeSocketPayloadLimit(raw json.RawMessage, target any, limit int) error {
-	if len(raw) == 0 || len(raw) > limit {
-		return errors.New("Agent protocol payload size is invalid")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(target); err != nil {
-		return err
-	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		return errors.New("Agent protocol payload has trailing data")
-	}
-	return nil
+	return protocol.DecodePayload(raw, target, 64*1024)
 }
 
 func encodePayload(value any) json.RawMessage {
