@@ -13,7 +13,7 @@ const (
 )
 
 type batchEntry struct {
-	args     []any
+	args     [auditEventFields]any
 	finished chan error
 }
 
@@ -56,6 +56,7 @@ func (w *BatchWriter) Run(ctx context.Context) {
 	defer timer.Stop()
 	timer.Stop()
 	batch := make([]batchEntry, 0, maxAuditBatch)
+	args := make([]any, 0, maxAuditBatch*auditEventFields)
 	for {
 		select {
 		case <-ctx.Done():
@@ -77,15 +78,15 @@ func (w *BatchWriter) Run(ctx context.Context) {
 		}
 		timer.Stop()
 		var err error
-		batch, err = w.commit(ctx, batch)
-		for _, entry := range batch {
-			entry.finished <- err
+		batch, err = w.commit(ctx, batch, args)
+		for i := range batch {
+			batch[i].finished <- err
 		}
 		clear(batch)
 	}
 }
 
-func (w *BatchWriter) commit(ctx context.Context, batch []batchEntry) ([]batchEntry, error) {
+func (w *BatchWriter) commit(ctx context.Context, batch []batchEntry, args []any) ([]batchEntry, error) {
 	tx, err := w.db.BeginTx(ctx, nil)
 	if err != nil {
 		return batch, err
@@ -100,10 +101,10 @@ drain:
 			break drain
 		}
 	}
-	args := make([]any, 0, len(batch)*7)
-	for _, entry := range batch {
-		args = append(args, entry.args...)
+	for i := range batch {
+		args = append(args, batch[i].args[:]...)
 	}
+	defer clear(args)
 	query := insertEventPrefix + strings.Repeat(insertEventRow+",", len(batch)-1) + insertEventRow
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return batch, err

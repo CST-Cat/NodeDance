@@ -81,6 +81,10 @@ async function verify() {
     await reaches(node, expire.id, 'expired')
     await rebootCore()
     assert.equal((await read(node, created.id)).status, 'queued')
+    const replayAfterRestart = await enqueue(node, { ...original, allowOffline: false }, key)
+    assert.equal(replayAfterRestart.id, created.id)
+    assert.equal(replayAfterRestart.status, 'queued')
+    await enqueue(node, { ...caseSpec('different'), allowOffline: false }, key, 409)
     const recoveryStarted = performance.now()
     await agent.start()
     const offline = await reaches(node, created.id, 'succeeded', true)
@@ -264,6 +268,17 @@ async function verify() {
       const frame = await busy.receiveType('host_request')
       assert.equal(frame.payload.action, 'commands.queue-submit')
       const end = new Date().toISOString()
+      const direct = Array.from({ length: 12 }, (_, index) => enqueue(busy.nodeId, { ...caseSpec(`busy-online-${index}`), allowOffline: false }))
+      for (let index = 0; index < direct.length; index++) {
+        const online = await busy.receiveType('host_request')
+        assert.equal(online.payload.action, 'commands.queue-submit')
+        assert.notEqual(online.payload.jobId, queued.id)
+        const response = await busy.post({ type: 'host_response', requestId: online.requestId, payload: { status: 202, job: {
+          id: online.payload.jobId, requestHash: online.payload.requestHash, status: 'running', startedAt: end,
+        } } })
+        assert.equal(response.status(), 204)
+      }
+      await Promise.all(direct)
       const finished = await busy.post({ type: 'host_response', requestId: queued.id, payload: { status: 200, job: {
         id: queued.id, requestHash: frame.payload.requestHash, status: 'succeeded', startedAt: end, finishedAt: end, exitCode: 0,
       } } })
@@ -278,7 +293,7 @@ async function verify() {
       const acknowledged = await busy.post({ type: 'host_response', requestId: confirmation.requestId, payload: { status: 200 } })
       assert.equal(acknowledged.status(), 204)
       await reaches(busy.nodeId, queued.id, 'succeeded', true)
-      store('agent_queue_backpressure', { busy_replies: 5, accepted_deliveries: 1, notified_before_receipt: true, acknowledged: true })
+      store('agent_queue_backpressure', { busy_replies: 5, accepted_deliveries: 1, concurrent_online_submissions: direct.length, notified_before_receipt: true, acknowledged: true })
     } finally {
       await busy.close()
     }

@@ -97,6 +97,7 @@ type Server struct {
 	readBrowserSession         *sql.Stmt
 	commandSpoolByID           *sql.Stmt
 	commandSpoolByKey          *sql.Stmt
+	commandSpoolKeys           *commandSpoolIndex
 	sessionRefreshMu           sync.Mutex
 	sessionRefreshes           map[sessionRefreshKey]struct{}
 	dataDir                    string
@@ -447,6 +448,11 @@ func New(version string, options Options) (*Server, error) {
 			_ = store.Close()
 			return nil, fmt.Errorf("prepare command state query: %w", err)
 		}
+	}
+	s.commandSpoolKeys, err = loadCommandSpoolIndex(context.Background(), store.Reader())
+	if err != nil {
+		_ = store.Close()
+		return nil, fmt.Errorf("load durable command keys: %w", err)
 	}
 	s.agentContext, s.agentCancel = context.WithCancel(context.Background())
 	s.shareUploadSlots = make(chan struct{}, 4)

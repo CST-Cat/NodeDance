@@ -10,11 +10,14 @@ import (
 
 const commandResultReadWindow = 5 * time.Second
 
-type commandResultSlot struct {
+type commandResultKey struct {
 	id, digest string
-	retained   bool
-	result     *protocol.CommandJob
-	readUntil  time.Time
+}
+
+type commandResultSlot struct {
+	commandResultKey
+	result    *protocol.CommandJob
+	readUntil time.Time
 }
 
 type commandResultWindow struct {
@@ -36,15 +39,18 @@ func (window *commandResultWindow) find(id string) *commandResultSlot {
 func (s *Server) sendCommand(ctx context.Context, c *agentConnection, req protocol.HostRequest, retained bool) (protocol.HostResponse, bool, error) {
 	if c != nil && c.capabilityEnabled(protocol.CapabilityCommandQueue) {
 		c.hostMu.Lock()
-		if c.hostResults == nil {
-			c.hostResults = new(commandResultWindow)
-		}
-		window := c.hostResults
-		if slot := window.find(req.JobID); slot == nil {
-			window.slots[window.next] = commandResultSlot{id: req.JobID, digest: req.RequestHash, retained: retained}
-			window.next = (window.next + 1) % len(window.slots)
-		} else if slot.digest == req.RequestHash {
-			slot.retained = slot.retained || retained
+		key := commandResultKey{id: req.JobID, digest: req.RequestHash}
+		if retained {
+			c.hostRetainedResult = key
+		} else {
+			if c.hostResults == nil {
+				c.hostResults = new(commandResultWindow)
+			}
+			window := c.hostResults
+			if window.find(req.JobID) == nil {
+				window.slots[window.next] = commandResultSlot{commandResultKey: key}
+				window.next = (window.next + 1) % len(window.slots)
+			}
 		}
 		c.hostMu.Unlock()
 	}
@@ -63,16 +69,16 @@ func (s *Server) acceptCommandResult(c *agentConnection, requestID string, respo
 	}
 	c.hostMu.Lock()
 	defer c.hostMu.Unlock()
-	slot := c.hostResults.find(requestID)
-	if slot == nil || slot.digest != result.RequestHash || slot.result != nil {
-		return
-	}
-	if slot.retained {
+	if c.hostRetainedResult == (commandResultKey{id: requestID, digest: result.RequestHash}) {
 		select {
 		case s.commandQueueResults <- retainedCommandResult{node: c.nodeID, agent: c.agentID, job: result}:
 		default:
 		}
-		*slot = commandResultSlot{}
+		c.hostRetainedResult = commandResultKey{}
+		return
+	}
+	slot := c.hostResults.find(requestID)
+	if slot == nil || slot.digest != result.RequestHash || slot.result != nil {
 		return
 	}
 	slot.result = result
@@ -95,7 +101,7 @@ func (c *agentConnection) commandResult(id, digest string, now time.Time, consum
 	c.hostMu.Lock()
 	defer c.hostMu.Unlock()
 	slot := c.hostResults.find(id)
-	if slot == nil || slot.result == nil || slot.retained || digest != "" && digest != slot.digest {
+	if slot == nil || slot.result == nil || digest != "" && digest != slot.digest {
 		return nil
 	}
 	result := slot.result

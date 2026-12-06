@@ -28,6 +28,7 @@ type agentConnection struct {
 	hostMu                   sync.Mutex
 	hostWaiters              map[string]chan protocol.HostResponse
 	hostResults              *commandResultWindow
+	hostRetainedResult       commandResultKey
 	hostSlots                chan struct{}
 	hostSubmissions          chan struct{}
 	updateMu                 sync.Mutex

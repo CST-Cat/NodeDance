@@ -79,13 +79,15 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, current 
 				return
 			}
 			id, digest := protocol.CommandJobID(key), protocol.CommandDigest(spec.CommandSpec)
-			stored, err := lookupQueuedCommand(ctx, s.commandSpoolByKey, nodeID, id)
-			if !errors.Is(err, sql.ErrNoRows) {
-				if err == nil && stored.RequestHash != digest {
-					err = errQueueConflict
+			if s.commandSpoolKeys.mayContain(id) {
+				stored, err := lookupQueuedCommand(ctx, s.commandSpoolByKey, nodeID, id)
+				if !errors.Is(err, sql.ErrNoRows) {
+					if err == nil && stored.RequestHash != digest {
+						err = errQueueConflict
+					}
+					writeQueueResponse(w, r, http.StatusAccepted, stored, err)
+					return
 				}
-				writeQueueResponse(w, r, http.StatusAccepted, stored, err)
-				return
 			}
 			if err := s.commandAudit.Record(ctx, event); err != nil {
 				http.Error(w, "cannot record host request", http.StatusInternalServerError)
@@ -324,20 +326,20 @@ func (s *Server) listQueuedCommands(ctx context.Context, nodeID string) ([]proto
 func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spec protocol.CommandSubmission, event audit.Event) (protocol.QueuedCommandJob, error) {
 	var empty protocol.QueuedCommandJob
 	digest := protocol.CommandDigest(spec.CommandSpec)
-	keyHash := hashText(key)
+	id := protocol.CommandJobID(key)
 	tx, err := s.store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return empty, err
 	}
 	defer tx.Rollback()
-	var id, priorDigest string
+	var priorID, priorDigest string
 	var ttl int
-	err = tx.QueryRowContext(ctx, `SELECT job_id,request_hash,ttl_seconds FROM queued_host_commands WHERE node_id=? AND key_hash=?`, nodeID, keyHash).Scan(&id, &priorDigest, &ttl)
+	err = tx.QueryRowContext(ctx, `SELECT job_id,request_hash,ttl_seconds FROM queued_host_commands WHERE node_id=? AND key_hash=?`, nodeID, id).Scan(&priorID, &priorDigest, &ttl)
 	if err == nil {
 		if priorDigest != digest || ttl != spec.TTLSeconds {
 			return empty, errQueueConflict
 		}
-		return readQueuedCommand(ctx, tx, nodeID, id)
+		return readQueuedCommand(ctx, tx, nodeID, priorID)
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return empty, err
@@ -358,7 +360,6 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 	if full {
 		return empty, errQueueLimit
 	}
-	id = protocol.CommandJobID(key)
 	aead, err := s.queueCipher()
 	if err != nil {
 		return empty, err
@@ -370,12 +371,13 @@ func (s *Server) enqueueHostCommand(ctx context.Context, nodeID, key string, spe
 	ciphertext := aead.Seal(nil, nil, payload, []byte(nodeID+id))
 	now := s.now().UTC()
 	expires := now.Add(time.Duration(spec.TTLSeconds) * time.Second)
-	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_host_commands(node_id,job_id,agent_id,actor_id,key_hash,agent_key,request_hash,command_blob,ttl_seconds,status,created_at,expires_at,updated_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`, nodeID, id, agentID, event.ActorID.Int64, keyHash, key, digest, ciphertext, spec.TTLSeconds, now.UnixNano(), expires.UnixNano(), now.UnixNano(), now.UnixNano()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO queued_host_commands(node_id,job_id,agent_id,actor_id,key_hash,agent_key,request_hash,command_blob,ttl_seconds,status,created_at,expires_at,updated_at,due_at) VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)`, nodeID, id, agentID, event.ActorID.Int64, id, key, digest, ciphertext, spec.TTLSeconds, now.UnixNano(), expires.UnixNano(), now.UnixNano(), now.UnixNano()); err != nil {
 		return empty, err
 	}
 	if err := audit.Record(ctx, tx, event); err != nil {
 		return empty, err
 	}
+	s.commandSpoolKeys.add(id)
 	if err := tx.Commit(); err != nil {
 		return empty, err
 	}

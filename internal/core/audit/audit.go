@@ -78,48 +78,50 @@ var containerIDPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 const insertEventPrefix = `INSERT INTO audit_entries(occurred_at, action, outcome, actor_id, remote_addr, target_kind, target_id) VALUES `
 const insertEventRow = `(?, ?, ?, ?, ?, ?, ?)`
 const insertEventSQL = insertEventPrefix + insertEventRow
+const auditEventFields = 7
 
 func Record(ctx context.Context, execer Execer, event Event) error {
 	args, err := eventInsertArgs(event)
 	if err != nil {
 		return err
 	}
-	_, err = execer.ExecContext(ctx, insertEventSQL, args...)
+	_, err = execer.ExecContext(ctx, insertEventSQL, args[:]...)
 	return err
 }
 
-func eventInsertArgs(event Event) ([]any, error) {
+func eventInsertArgs(event Event) ([auditEventFields]any, error) {
+	var empty [auditEventFields]any
 	if _, ok := actions[event.Action]; !ok {
-		return nil, errors.New("audit action is not allowlisted")
+		return empty, errors.New("audit action is not allowlisted")
 	}
 	if _, ok := outcomes[event.Outcome]; !ok {
-		return nil, errors.New("audit outcome is not allowlisted")
+		return empty, errors.New("audit outcome is not allowlisted")
 	}
 	targetKind, targetID := any(nil), any(nil)
 	if event.Target.Kind != "" || event.Target.ID != "" {
 		switch event.Target.Kind {
 		case TargetAccount:
 			if len(event.Target.ID) == 0 || strings.Trim(event.Target.ID, "0123456789") != "" {
-				return nil, errors.New("invalid account target")
+				return empty, errors.New("invalid account target")
 			}
 		case TargetDomain, TargetCertificate, TargetCertificateAccount, TargetDNSProvider, TargetCertificateJob, TargetNode, TargetAgent, TargetAlert, TargetFeed:
 			if !targetIDPattern.MatchString(event.Target.ID) {
-				return nil, errors.New("audit target ID must be a canonical UUID")
+				return empty, errors.New("audit target ID must be a canonical UUID")
 			}
 		case TargetTerminalHost:
 			if !targetIDPattern.MatchString(event.Target.ID) {
-				return nil, errors.New("host terminal audit target ID must be a canonical node UUID")
+				return empty, errors.New("host terminal audit target ID must be a canonical node UUID")
 			}
 		case TargetCommandBatch, TargetTerminalContainer:
 			if !containerIDPattern.MatchString(event.Target.ID) {
-				return nil, errors.New("container terminal audit target ID must be a full Docker ID")
+				return empty, errors.New("container terminal audit target ID must be a full Docker ID")
 			}
 		case TargetFile:
 			if !validFileTarget(event.Target.ID) {
-				return nil, errors.New("audit file target is invalid")
+				return empty, errors.New("audit file target is invalid")
 			}
 		default:
-			return nil, errors.New("audit target kind is not allowlisted")
+			return empty, errors.New("audit target kind is not allowlisted")
 		}
 		targetKind, targetID = string(event.Target.Kind), event.Target.ID
 	}
@@ -129,7 +131,7 @@ func eventInsertArgs(event Event) ([]any, error) {
 	if ip := net.ParseIP(event.RemoteAddr); event.RemoteAddr != "unknown" && ip == nil {
 		event.RemoteAddr = "unknown"
 	}
-	return []any{event.OccurredAt.Unix(), event.Action, event.Outcome, nullableActor(event.ActorID), event.RemoteAddr, targetKind, targetID}, nil
+	return [auditEventFields]any{event.OccurredAt.Unix(), event.Action, event.Outcome, nullableActor(event.ActorID), event.RemoteAddr, targetKind, targetID}, nil
 }
 
 func validFileTarget(value string) bool {
